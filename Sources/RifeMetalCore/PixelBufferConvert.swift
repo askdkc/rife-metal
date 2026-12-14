@@ -5,9 +5,15 @@ import Metal
 /// Helpers for binding CVPixelBuffer / MTLTexture to MPSGraphTensorData.
 public enum PixelBufferConvert {
 
-    /// Creates an MTLTexture view of a CVPixelBuffer (BGRA8). Caller retains the buffer.
+    /// Creates an MTLTexture view of a CVPixelBuffer (BGRA8 or RGBA8). Caller retains the buffer.
     public static func makeTexture(from pixelBuffer: CVPixelBuffer,
                                     textureCache: CVMetalTextureCache) throws -> MTLTexture {
+        try binding(from: pixelBuffer, textureCache: textureCache).texture
+    }
+
+    // Retain the Core Video view itself until the enclosing command completes.
+    static func binding(from pixelBuffer: CVPixelBuffer, textureCache: CVMetalTextureCache)
+        throws -> (view: CVMetalTexture, texture: MTLTexture) {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         var cvTex: CVMetalTexture?
@@ -16,7 +22,7 @@ public enum PixelBufferConvert {
             textureCache,
             pixelBuffer,
             nil,
-            .bgra8Unorm,
+            CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32RGBA ? .rgba8Unorm : .bgra8Unorm,
             width, height, 0,
             &cvTex
         )
@@ -25,10 +31,10 @@ public enum PixelBufferConvert {
             throw NSError(domain: "PixelBufferConvert", code: Int(err),
                           userInfo: [NSLocalizedDescriptionKey: "CVMetalTextureCacheCreateTextureFromImage failed"])
         }
-        return tex
+        return (cvTex, tex)
     }
 
-    /// Allocates an output CVPixelBuffer (BGRA8) of the given size, Metal-compatible.
+    /// Allocates an output CVPixelBuffer (BGRA8 or RGBA8) of the given size, Metal-compatible.
     public static func makeOutputPixelBuffer(width: Int, height: Int) throws -> CVPixelBuffer {
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),

@@ -9,6 +9,7 @@ public final class RifeInterpolator: @unchecked Sendable {
     private let qualityTier: RifeQualityTier
     internal let queue = DispatchQueue(label: "rife.metal.interpolator", qos: .userInitiated)
     internal var graph: IFNetGraph?
+    let frames = FramePool()
     private var graphResolution: (Int, Int)?
 
     public init(configuration: RifeConfiguration) throws {
@@ -55,58 +56,14 @@ public final class RifeInterpolator: @unchecked Sendable {
         let currFmt = CVPixelBufferGetPixelFormatType(current)
         let allowed: Set<OSType> = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA]
         guard allowed.contains(prevFmt), allowed.contains(currFmt) else {
-            throw RifeError.unsupportedPixelFormat(prevFmt)
+            throw RifeError.unsupportedPixelFormat(allowed.contains(prevFmt) ? currFmt : prevFmt)
         }
 
         return try queue.sync {
-            let padMul = qualityTier.paddingMultiple
-            let paddedW = ((prevW + padMul - 1) / padMul) * padMul
-            let paddedH = ((prevH + padMul - 1) / padMul) * padMul
-            let needsPad = (paddedW != prevW) || (paddedH != prevH)
-
-            let prevPadded: CVPixelBuffer
-            let currPadded: CVPixelBuffer
-            if needsPad {
-                do {
-                    prevPadded = try padPixelBufferForStream(previous, paddedW: paddedW, paddedH: paddedH)
-                    currPadded = try padPixelBufferForStream(current,  paddedW: paddedW, paddedH: paddedH)
-                } catch {
-                    throw RifeError.inferenceFailed(String(describing: error))
-                }
-            } else {
-                prevPadded = previous
-                currPadded = current
-            }
-
-            let g = try ensureGraph(width: paddedW, height: paddedH)
-
-            var results: [CVPixelBuffer] = []
-            results.reserveCapacity(timesteps.count)
-            for t in timesteps {
-                let outPadded: CVPixelBuffer
-                do {
-                    outPadded = try PixelBufferConvert.makeOutputPixelBuffer(width: paddedW, height: paddedH)
-                } catch {
-                    throw RifeError.inferenceFailed(String(describing: error))
-                }
-                do {
-                    try g.run(previous: prevPadded, current: currPadded,
-                              output: outPadded, timestep: t)
-                } catch {
-                    throw RifeError.inferenceFailed(String(describing: error))
-                }
-                if needsPad {
-                    do {
-                        let cropped = try cropPixelBufferForStream(outPadded, width: prevW, height: prevH)
-                        results.append(cropped)
-                    } catch {
-                        throw RifeError.inferenceFailed(String(describing: error))
-                    }
-                } else {
-                    results.append(outPadded)
-                }
-            }
-            return results
+            let graph = try graphForFrame(width: prevW, height: prevH)
+            let outputs = try timesteps.map { _ in try frames.take(prevW, prevH) }
+            try render(graph, previous, current, timesteps, outputs)
+            return outputs
         }
     }
 
@@ -127,175 +84,31 @@ public final class RifeInterpolator: @unchecked Sendable {
         let currFmt = CVPixelBufferGetPixelFormatType(current)
         let outFmt  = CVPixelBufferGetPixelFormatType(output)
         let allowed: Set<OSType> = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA]
-        guard allowed.contains(prevFmt), allowed.contains(currFmt), allowed.contains(outFmt) else {
-            throw RifeError.unsupportedPixelFormat(prevFmt)
+        for format in [prevFmt, currFmt, outFmt] where !allowed.contains(format) {
+            throw RifeError.unsupportedPixelFormat(format)
         }
 
         try queue.sync {
-            let padMul  = qualityTier.paddingMultiple
-            let paddedW = ((prevW + padMul - 1) / padMul) * padMul
-            let paddedH = ((prevH + padMul - 1) / padMul) * padMul
-
-            let needsPad = (paddedW != prevW) || (paddedH != prevH)
-            let prevPadded: CVPixelBuffer
-            let currPadded: CVPixelBuffer
-            let outPadded:  CVPixelBuffer
-
-            if needsPad {
-                do {
-                    prevPadded = try padPixelBufferForStream(previous, paddedW: paddedW, paddedH: paddedH)
-                    currPadded = try padPixelBufferForStream(current,  paddedW: paddedW, paddedH: paddedH)
-                    outPadded  = try PixelBufferConvert.makeOutputPixelBuffer(width: paddedW, height: paddedH)
-                } catch {
-                    throw RifeError.inferenceFailed(String(describing: error))
-                }
-            } else {
-                prevPadded = previous
-                currPadded = current
-                outPadded  = output
-            }
-
-            let g = try ensureGraph(width: paddedW, height: paddedH)
-            do {
-                try g.run(previous: prevPadded, current: currPadded, output: outPadded)
-            } catch {
-                throw RifeError.inferenceFailed(String(describing: error))
-            }
-
-            if needsPad {
-                do {
-                    try cropPixelBufferForStream(outPadded, into: output)
-                } catch {
-                    throw RifeError.inferenceFailed(String(describing: error))
-                }
+            let graph = try graphForFrame(width: prevW, height: prevH)
+            try frames.withOutput(output) { target in
+                try render(graph, previous, current, [0.5], [target])
             }
         }
     }
 
-    internal func padPixelBufferForStream(_ buffer: CVPixelBuffer,
-                                          paddedW: Int,
-                                          paddedH: Int,
-                                          reusing destination: CVPixelBuffer? = nil) throws -> CVPixelBuffer {
-        let srcW = CVPixelBufferGetWidth(buffer)
-        let srcH = CVPixelBufferGetHeight(buffer)
-        if srcW == paddedW && srcH == paddedH { return buffer }
-
-        let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: paddedW,
-            kCVPixelBufferHeightKey as String: paddedH,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-        ]
-        var dst = destination
-        let err = dst == nil ? CVPixelBufferCreate(kCFAllocatorDefault,
-                                      paddedW, paddedH,
-                                      kCVPixelFormatType_32BGRA,
-                                      attrs as CFDictionary, &dst) : kCVReturnSuccess
-        guard err == kCVReturnSuccess, let dst else {
-            throw RifeError.inferenceFailed("padPixelBuffer: CVPixelBufferCreate failed: \(err)")
+    private func render(_ graph: IFNetGraph, _ previous: CVPixelBuffer, _ current: CVPixelBuffer,
+                        _ times: [Float], _ outputs: [CVPixelBuffer]) throws {
+        do {
+            try graph.runPair(previous: frames.input(previous), current: frames.input(current),
+                              timesteps: times, outputs: outputs)
+        } catch {
+            throw RifeError.inferenceFailed(String(describing: error))
         }
-
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        CVPixelBufferLockBaseAddress(dst, [])
-        defer {
-            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
-            CVPixelBufferUnlockBaseAddress(dst, [])
-        }
-
-        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-        let dstBytesPerRow = CVPixelBufferGetBytesPerRow(dst)
-        guard let srcBase = CVPixelBufferGetBaseAddress(buffer),
-              let dstBase = CVPixelBufferGetBaseAddress(dst) else {
-            throw RifeError.inferenceFailed("padPixelBuffer: base address nil")
-        }
-
-        let srcRowBytesUsed = srcW * 4
-        for y in 0..<paddedH {
-            let srcY = min(y, srcH - 1)
-            let srcRow = srcBase.advanced(by: srcY * srcBytesPerRow)
-            let dstRow = dstBase.advanced(by: y * dstBytesPerRow)
-            // Copy main content
-            memcpy(dstRow, srcRow, srcRowBytesUsed)
-            // Replicate last column for the padding region
-            if paddedW > srcW {
-                let lastPixel = srcRow.advanced(by: (srcW - 1) * 4)
-                for x in srcW..<paddedW {
-                    dstRow.advanced(by: x * 4).copyMemory(from: lastPixel, byteCount: 4)
-                }
-            }
-        }
-        return dst
     }
 
-    internal func cropPixelBufferForStream(_ buffer: CVPixelBuffer,
-                                            width: Int,
-                                            height: Int) throws -> CVPixelBuffer {
-        let srcW = CVPixelBufferGetWidth(buffer)
-        let srcH = CVPixelBufferGetHeight(buffer)
-        if srcW == width && srcH == height { return buffer }
-
-        let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-        ]
-        var dst: CVPixelBuffer?
-        let err = CVPixelBufferCreate(kCFAllocatorDefault,
-                                      width, height,
-                                      kCVPixelFormatType_32BGRA,
-                                      attrs as CFDictionary, &dst)
-        guard err == kCVReturnSuccess, let dst else {
-            throw RifeError.inferenceFailed("cropPixelBuffer: CVPixelBufferCreate failed: \(err)")
-        }
-
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        CVPixelBufferLockBaseAddress(dst, [])
-        defer {
-            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
-            CVPixelBufferUnlockBaseAddress(dst, [])
-        }
-
-        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-        let dstBytesPerRow = CVPixelBufferGetBytesPerRow(dst)
-        guard let srcBase = CVPixelBufferGetBaseAddress(buffer),
-              let dstBase = CVPixelBufferGetBaseAddress(dst) else {
-            throw RifeError.inferenceFailed("cropPixelBuffer: base address nil")
-        }
-
-        let rowBytes = width * 4
-        for y in 0..<height {
-            let srcRow = srcBase.advanced(by: y * srcBytesPerRow)
-            let dstRow = dstBase.advanced(by: y * dstBytesPerRow)
-            memcpy(dstRow, srcRow, rowBytes)
-        }
-        return dst
-    }
-
-    internal func cropPixelBufferForStream(_ buffer: CVPixelBuffer,
-                                            into dst: CVPixelBuffer) throws {
-        let w = CVPixelBufferGetWidth(dst)
-        let h = CVPixelBufferGetHeight(dst)
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        CVPixelBufferLockBaseAddress(dst, [])
-        defer {
-            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
-            CVPixelBufferUnlockBaseAddress(dst, [])
-        }
-        let srcStride = CVPixelBufferGetBytesPerRow(buffer)
-        let dstStride = CVPixelBufferGetBytesPerRow(dst)
-        guard let srcBase = CVPixelBufferGetBaseAddress(buffer),
-              let dstBase = CVPixelBufferGetBaseAddress(dst) else {
-            throw RifeError.inferenceFailed("cropPixelBuffer(into:): base address nil")
-        }
-        let rowBytes = w * 4
-        for y in 0..<h {
-            let srcRow = srcBase.advanced(by: y * srcStride)
-            let dstRow = dstBase.advanced(by: y * dstStride)
-            memcpy(dstRow, srcRow, rowBytes)
-        }
+    private func graphForFrame(width: Int, height: Int) throws -> IFNetGraph {
+        let m = qualityTier.paddingMultiple
+        return try ensureGraph(width: (width + m - 1) / m * m, height: (height + m - 1) / m * m)
     }
 
     private func ensureGraph(width: Int, height: Int) throws -> IFNetGraph {
@@ -320,20 +133,7 @@ public final class RifeInterpolator: @unchecked Sendable {
         guard width > 0, height > 0 else {
             throw RifeError.dimensionMismatch
         }
-        let padMul = qualityTier.paddingMultiple
-        let paddedW = ((width + padMul - 1) / padMul) * padMul
-        let paddedH = ((height + padMul - 1) / padMul) * padMul
-
-        let g = try ensureGraph(width: paddedW, height: paddedH)
-        let intScale = qualityTier.internalScale
-        let paddedIntW = Int((Double(paddedW) * intScale).rounded(.toNearestOrAwayFromZero))
-        let paddedIntH = Int((Double(paddedH) * intScale).rounded(.toNearestOrAwayFromZero))
-
-        return RifeStream(interpolator: self,
-                          graph: g,
-                          width: width, height: height,
-                          paddedW: paddedW, paddedH: paddedH,
-                          paddedIntW: paddedIntW, paddedIntH: paddedIntH,
-                          queue: queue)
+        let graph = try queue.sync { try graphForFrame(width: width, height: height) }
+        return RifeStream(interpolator: self, graph: graph, width: width, height: height, queue: queue)
     }
 }

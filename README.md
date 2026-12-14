@@ -141,6 +141,41 @@ The CLI requires `-m` explicitly because executables don't inherit the
 library's `Bundle.module` resource resolution. Point it at the bundled
 `.rmw` shipped in `Sources/RifeMetal/Resources/` or any custom file.
 
+### Persistent batches and direct movie output
+
+The CLI accepts tab-separated image pairs on stdin with `--batch`. Each row
+specifies the first input, second input, and output template, in that order.
+Use independent rows and distinct output names. The process loads the model
+once and reuses the graph for successive pairs with the same padded dimensions.
+
+```bash
+model=Sources/RifeMetal/Resources/rife-v4.25.rmw
+printf 'a.png\tb.png\tab.png\nb.png\tc.png\tbc.png\n' |
+  .build/release/rife-metal --batch -m "$model" --timesteps 0.25,0.5,0.75
+```
+
+For consecutive frames, pass one path per line to `--sequence`. The input
+images must have the same dimensions. The CLI inserts the requested frames
+between consecutive originals, including the first and last originals once.
+Use a new `.mov` path and strictly increasing timesteps. `--fps` is the source
+rate. The example below produces 96 fps from 24 fps.
+
+```bash
+printf '%s\n' a.png b.png c.png |
+  .build/release/rife-metal --sequence --fps 24 -m "$model" \
+    --timesteps 0.25,0.5,0.75 -o interpolated.mov
+```
+
+AVFoundation receives the original and generated BGRA surfaces directly
+and writes a silent ProRes 4444 track with sRGB transfer and BT.709 primaries.
+The writer serializes output and allows at most two pending writes. Slow
+storage or encoding applies backpressure to inference.
+
+For Swift video clients, use `makeStream(width:height:)` and `push(_:into:)`
+with reusable IOSurface-backed BGRA buffers. The first push primes the cache
+and returns `false`. Wait for the consumer to release each output before
+writing to it again. Array-returning APIs retain all outputs for that call.
+
 ## Custom weights (advanced / maintainers)
 
 To regenerate the bundled `.rmw` from a different Practical-RIFE checkpoint
@@ -170,9 +205,11 @@ The bundled `.rmw` ships with parity verified against the upstream Practical-RIF
 v4.25 PyTorch reference. To re-verify locally:
 
 ```bash
-swift test                       # 37 XCTests: PSNR, multi-timestep, stream, shape sanity
+swift test -c release            # PSNR, multi-timestep, stream, line art, edge handling
 python3 tools/parity-test.py     # CLI parity vs PyTorch v4.25 reference; expects 37+ dB on hq
-python3 tools/cli-multi-test.py  # multi-output filename templating
+python3 tools/cli-multi-test.py --out-dir .build
+python3 tools/cli-stream-test.py # batch and movie validation, needs ffmpeg and ffprobe
+python3 tools/benchmark.py       # cold and warm release measurements in .build/measurements
 ```
 
 `tools/parity-test.py` runs the CLI on `Tests/fixtures/{frame_a,frame_b}.png`
@@ -184,6 +221,17 @@ For per-stage activation debugging on architecture-port work, set
 `RIFE_DUMP_DIR=/path/to/dir` to dump per-stage `stage{0..N}_flow.npy` /
 `mask.npy` / `feat.npy` files; compare against a PyTorch reference set
 regenerated via `tools/_emit_reference.py`.
+
+On unified-memory Apple GPUs, the optimized path uses MPSGraph level 0
+and keeps the IFNet stages on the GPU. Set `RIFE_REFERENCE=1` before
+initializing the interpolator to use the original MPSGraph placement and
+resize order. The two paths share the Metal input, warp and output kernels.
+`RIFE_VERBOSE=1` reports the GPU timestamp span, including gaps between
+command buffers. `RIFE_PROFILE_STAGES=1` adds synchronization for separate
+stage timings. Leave both unset for throughput measurements.
+
+See the [M6 release measurements](docs/benchmarks/m6-32gb.md) for the full
+matrix, methodology, comparison with the original binary, and limitations.
 
 ## Status & roadmap
 

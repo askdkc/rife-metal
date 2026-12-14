@@ -27,20 +27,30 @@ public final class IFNetGraph {
     private let internalHeight: Int
     private let internalScale: Double
     private let scaleList: [Int]
-    // 仅 Balanced 融合裁剪；空阶段模型仍使用完整尺寸的转换回退。
-    package var supportsCroppedOutput: Bool { internalScale == 0.5 && !scaleList.isEmpty }
     private let textureCache: CVMetalTextureCache
 
     /// Pre-allocated buffer/texture pool — eliminates per-call GPU heap traffic.
     private let pool: BufferPool
+    private var pair: (FrameSlot, FrameSlot)?
+
+    package func makeSlot() throws -> FrameSlot {
+        try FrameSlot(device: context.device, width: width, height: height,
+                      intW: internalWidth, intH: internalHeight)
+    }
+
+    private func pairSlots() throws -> (FrameSlot, FrameSlot) {
+        if let pair { return pair }
+        let slots = try (makeSlot(), makeSlot())
+        pair = slots
+        return slots
+    }
 
     /// Pairs an MPSGraphExecutable with the ordered list of placeholder tensors
     /// it was compiled against — required for deterministic input ordering at runtime.
     private struct CompiledStage {
         let executable: MPSGraphExecutable
-        /// Placeholders in the exact order the feeds dict was built; mirrors the order
-        /// in which runtime MPSGraphTensorData values must be supplied to encode(to:inputs:).
-        let inputTensors: [MPSGraphTensor]
+        let feedIndices: [Int]
+        let writesFeatures: Bool
     }
 
     private let stageExecutables: [CompiledStage]
@@ -95,11 +105,7 @@ public final class IFNetGraph {
         // any out-of-memory error surfaces early (at warmup, not mid-inference).
         let pool = try BufferPool(
             device: context.device,
-            paddedW: width,
-            paddedH: height,
-            internalWidth: intW,
-            internalHeight: intH,
-            internalScale: internalScale
+            internalWidth: intW, internalHeight: intH
         )
         self.pool = pool
         if ProcessInfo.processInfo.environment["RIFE_VERBOSE"] == "1" {
@@ -233,7 +239,7 @@ public final class IFNetGraph {
                           feeds: feeds,
                           targetTensors: [sum],
                           targetOperations: nil,
-                          compilationDescriptor: nil)
+                          compilationDescriptor: context.compilationDescriptor)
     }
 
     // MARK: - Encoder Head compilation
@@ -292,7 +298,7 @@ public final class IFNetGraph {
                           feeds: feeds,
                           targetTensors: [out],
                           targetOperations: nil,
-                          compilationDescriptor: nil)
+                          compilationDescriptor: context.compilationDescriptor)
     }
 
     // MARK: - Stage executable compilation
@@ -310,7 +316,7 @@ public final class IFNetGraph {
         //   Stage 0: cat(img0[3], img1[3], f0[4], f1[4], t[1]) = 15 ch
         //            IFBlock receives this 15-ch input; conv0 in_ch = 15.
         //   Stage i>0: cat(warped0[3], warped1[3], wf0[4], wf1[4], t[1], mask[1], feat[8]) = 24 ch
-        //              IFBlock then concats downsampled prev_flow [4] inside build() → 28 ch.
+        //              Append prev_flow [4] at the stage resolution → 28 ch.
         //
         // Placeholders are at IFNet *internal* resolution.
 
@@ -320,6 +326,13 @@ public final class IFNetGraph {
                                      dataType: .float16, name: "img1")
         let tTensor = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 1],
                                      dataType: .float16, name: "t")
+
+        // Resize each channel group before concatenation. A full-size concat
+        // wastes a 24-channel image for each coarse refinement stage.
+        func resized(_ inputs: [MPSGraphTensor]) -> [MPSGraphTensor] {
+            guard context.useGPUPlacement, scale != 1 else { return inputs }
+            return inputs.map { g.rifeBilinearResize(input: $0, scaleFactor: 1 / Double(scale)) }
+        }
 
         let blockInput: MPSGraphTensor
         let orderedInputs: [MPSGraphTensor]
@@ -332,7 +345,7 @@ public final class IFNetGraph {
                                     dataType: .float16, name: "f1")
             // Concat order matches PyTorch: torch.cat((img0, img1, f0, f1, timestep), 1) in NCHW
             // which in NHWC is dim=3 concat: [img0, img1, f0, f1, t]
-            blockInput = g.concatTensors([img0, img1, f0, f1, tTensor], dimension: 3,
+            blockInput = g.concatTensors(resized([img0, img1, f0, f1, tTensor]), dimension: 3,
                                           name: "stage0.concat")
             orderedInputs = [img0, img1, f0, f1, tTensor]
         } else {
@@ -350,591 +363,145 @@ public final class IFNetGraph {
                                           dataType: .float16, name: "prev_feat")
             let prevFlow = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 4],
                                           dataType: .float16, name: "prev_flow")
-            prevFlowPlaceholder = prevFlow
-            // Concat order matches PyTorch:
-            //   torch.cat((warped_img0, warped_img1, wf0, wf1, timestep, mask, feat), 1)
-            // (IFBlockBuilder concats prev_flow inside build(), after the spatial downsample.)
-            blockInput = g.concatTensors([warped0, warped1, wf0, wf1, tTensor, prevMask, prevFeat],
-                                          dimension: 3, name: "stage\(stageIndex).concat")
-            // orderedInputs order matches the runtime allInputPairs table in run().
-            orderedInputs = [img0, img1, tTensor, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
+            var parts = resized([warped0, warped1, wf0, wf1, tTensor, prevMask, prevFeat])
+            // The last stage already has full-resolution flow. Append it
+            // directly rather than materializing a separate 24-channel concat.
+            if scale == 1 && context.useGPUPlacement {
+                parts.append(prevFlow)
+            } else {
+                prevFlowPlaceholder = prevFlow
+            }
+            blockInput = g.concatTensors(parts, dimension: 3, name: "stage\(stageIndex).concat")
+            orderedInputs = [tTensor, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
         }
 
-        // Note: img0 / img1 placeholders are created for all stages but only fed for stage 0.
-        // For stage i>0 they sit in orderedInputs so the feeds dict size is correct, but
-        // they are not wired into blockInput — MPSGraph may or may not include them in the
-        // final graph. We include them in feeds to keep the compile signature consistent.
-
+        let writesFeatures = !context.useGPUPlacement || stageIndex + 1 < weights.header.scaleList.count
         let blockBuilder = IFBlockBuilder(graph: g, weights: weights,
                                            prefix: "block\(stageIndex).")
         let (flow, mask, feat) = try blockBuilder.build(input: blockInput,
                                                          previousFlow: prevFlowPlaceholder,
+                                                         compact: context.useGPUPlacement,
+                                                         writesFeatures: writesFeatures,
                                                          scale: scale)
 
         let feeds = Dictionary(uniqueKeysWithValues: orderedInputs.map { tensor -> (MPSGraphTensor, MPSGraphShapedType) in
             (tensor, MPSGraphShapedType(shape: tensor.shape!, dataType: tensor.dataType))
         })
 
-        let exec = g.compile(with: mpsDevice,
-                              feeds: feeds,
-                              targetTensors: [flow, mask, feat],
-                              targetOperations: nil,
-                              compilationDescriptor: nil)
-        return CompiledStage(executable: exec, inputTensors: orderedInputs)
+        let exec = g.compile(with: mpsDevice, feeds: feeds,
+                             targetTensors: [flow, mask, feat].compactMap { $0 },
+                             targetOperations: nil, compilationDescriptor: context.compilationDescriptor)
+        let indices = try (exec.feedTensors ?? orderedInputs).map { tensor -> Int in
+            guard let index = orderedInputs.firstIndex(where: { $0 === tensor }) else {
+                throw IFNetError.dimensionsMismatch
+            }
+            return index
+        }
+        return CompiledStage(executable: exec, feedIndices: indices, writesFeatures: writesFeatures)
     }
 
     // MARK: - Inference orchestration
 
-    /// Runs IFNet on two BGRA8 input pixel buffers, writes the result at the given `timestep`
-    /// to the BGRA8 output buffer. `timestep ∈ (0, 1)`; `0.5` produces the midframe.
-    ///
-    /// All GPU work (input conversion, encoder Head, IFNet stages with per-stage warps at
-    /// internal res, final-flow upsample, full-res warp, blend, BGRA writeout) is encoded onto
-    /// a single MPSCommandBuffer which is committed once at the end.
-    ///
-    /// Intermediate buffers and textures are reused from the pre-allocated BufferPool — no
-    /// MTLBuffer or MTLTexture allocations occur per call.
-    public func run(previous: CVPixelBuffer,
-                    current:  CVPixelBuffer,
-                    output:   CVPixelBuffer,
-                    timestep: Float = 0.5) throws {
-        pool.setTimestep(timestep)
-        let verbose = ProcessInfo.processInfo.environment["RIFE_VERBOSE"] == "1"
-        let dumpDir = ProcessInfo.processInfo.environment["RIFE_DUMP_DIR"]
-        let benchStart = verbose ? DispatchTime.now() : nil
-        defer {
-            if verbose, let start = benchStart {
-                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- start.uptimeNanoseconds
-                let ms = Double(elapsedNs) / 1_000_000
-                FileHandle.standardError.write(Data(String(format: "[bench] inference: %.2f ms\n", ms).utf8))
-            }
-        }
-        let gpuTimingEnabled = verbose
-        let queue = context.commandQueue
-        let conv = context.conversionKernels
-        let warp = context.warpKernel
-        let p = pool  // shorthand alias
-
-        let useInternalScale = internalScale != 1.0
-        let intW = internalWidth
-        let intH = internalHeight
-
-        // 1. Pixel-buffer-backed MTLTextures for input/output (zero copy via IOSurface).
-        let prevTex = try PixelBufferConvert.makeTexture(from: previous, textureCache: textureCache)
-        let currTex = try PixelBufferConvert.makeTexture(from: current,  textureCache: textureCache)
-        let outTex  = try PixelBufferConvert.makeTexture(from: output,   textureCache: textureCache)
-
-        // 2. Pre-built MPSGraphTensorData wrappers around pool buffers.
-        let flowShape:    [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 4]
-        let maskShape:    [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 1]
-        let intRGBShape:  [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 3]
-        let intFeat4Shape:[NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 4]
-        let intFeat8Shape:[NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 8]
-
-        let img0IntTD = MPSGraphTensorData(p.img0IntBuf, shape: intRGBShape,  dataType: .float16)
-        let img1IntTD = MPSGraphTensorData(p.img1IntBuf, shape: intRGBShape,  dataType: .float16)
-        let tTD       = MPSGraphTensorData(p.tBuf,       shape: maskShape,    dataType: .float16)
-
-        // Encoder feature tensor-data descriptors.
-        let f0TD = MPSGraphTensorData(p.f0Buf, shape: intFeat4Shape, dataType: .float16)
-        let f1TD = MPSGraphTensorData(p.f1Buf, shape: intFeat4Shape, dataType: .float16)
-
-        // Warped feature tensor-data (filled per-stage).
-        let wf0TD = MPSGraphTensorData(p.stageWf0Buf, shape: intFeat4Shape, dataType: .float16)
-        let wf1TD = MPSGraphTensorData(p.stageWf1Buf, shape: intFeat4Shape, dataType: .float16)
-
-        // Flow/mask ping-pong accumulators.
-        let flowAccTD_A = MPSGraphTensorData(p.flowAccBufA, shape: flowShape, dataType: .float16)
-        let maskAccTD_A = MPSGraphTensorData(p.maskAccBufA, shape: maskShape, dataType: .float16)
-        let flowAccTD_B = MPSGraphTensorData(p.flowAccBufB, shape: flowShape, dataType: .float16)
-        let maskAccTD_B = MPSGraphTensorData(p.maskAccBufB, shape: maskShape, dataType: .float16)
-        let flowRawTD   = MPSGraphTensorData(p.flowRawBuf,  shape: flowShape, dataType: .float16)
-        let maskRawTD   = MPSGraphTensorData(p.maskRawBuf,  shape: maskShape, dataType: .float16)
-
-        // Feat ping-pong accumulators.
-        let featAccTD_A = MPSGraphTensorData(p.stageFeatBufA, shape: intFeat8Shape, dataType: .float16)
-        let featAccTD_B = MPSGraphTensorData(p.stageFeatBufB, shape: intFeat8Shape, dataType: .float16)
-
-        let stageWarped0TD = MPSGraphTensorData(p.stageWarped0Buf, shape: intRGBShape, dataType: .float16)
-        let stageWarped1TD = MPSGraphTensorData(p.stageWarped1Buf, shape: intRGBShape, dataType: .float16)
-
-        // 3. Single command buffer for the whole inference.
-        guard let cb = queue.makeCommandBuffer() else {
-            throw IFNetError.commandBufferFailed("makeCommandBuffer failed")
-        }
-        var mpsCB = MPSCommandBuffer(commandBuffer: cb)
-
-        // Helper: dispatch a compute kernel grid covering the given dims.
-        func dispatch2D(_ enc: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState,
-                        gridW: Int, gridH: Int) {
-            let w = pipeline.threadExecutionWidth
-            let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / w)
-            let tg = MTLSize(width: w, height: h, depth: 1)
-            let groups = MTLSize(
-                width:  (gridW + w - 1) / w,
-                height: (gridH + h - 1) / h,
-                depth: 1
-            )
-            enc.dispatchThreadgroups(groups, threadsPerThreadgroup: tg)
-        }
-
-        // 3a. Full-res BGRA → RGB packed buffer → expand to full-res RGBA texture (warp source).
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("input convert: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.bgraToRGB)
-            enc.setTexture(prevTex, index: 0)
-            enc.setBuffer(p.img0FullBuf, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraToRGB, gridW: width, gridH: height)
-            enc.setTexture(currTex, index: 0)
-            enc.setBuffer(p.img1FullBuf, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraToRGB, gridW: width, gridH: height)
-
-            enc.setComputePipelineState(conv.rgbBufToRGBATex)
-            enc.setBuffer(p.img0FullBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex0Full, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: width, gridH: height)
-            enc.setBuffer(p.img1FullBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex1Full, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: width, gridH: height)
-            enc.endEncoding()
-        }
-
-        // 3b. Internal-res RGB packed buffers + RGBA textures.
-        if useInternalScale {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("downsample fused: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.bgraDownsampleToRGB)
-            var invScale: Float = Float(1.0 / internalScale)
-            var outDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            enc.setBytes(&invScale, length: MemoryLayout<Float>.size, index: 1)
-            enc.setBytes(&outDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
-            enc.setTexture(prevTex, index: 0)
-            enc.setBuffer(p.img0IntBuf, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraDownsampleToRGB, gridW: intW, gridH: intH)
-            enc.setTexture(currTex, index: 0)
-            enc.setBuffer(p.img1IntBuf, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraDownsampleToRGB, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("internal expand: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.rgbBufToRGBATex)
-            enc.setBuffer(p.img0IntBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex0Int, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: intW, gridH: intH)
-            enc.setBuffer(p.img1IntBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex1Int, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
-
-        // 3c. Encoder Head: run img0Int → f0Buf and img1Int → f1Buf.
-        //     Encoder is run twice using the same compiled executable.
-        encoderExecutable.encode(to: mpsCB,
-                                  inputs: [img0IntTD],
-                                  results: [f0TD],
-                                  executionDescriptor: nil)
-        encoderExecutable.encode(to: mpsCB,
-                                  inputs: [img1IntTD],
-                                  results: [f1TD],
-                                  executionDescriptor: nil)
-
-        // 3d. Expand f0Buf/f1Buf (4-ch fp16 buffers) → f0Tex/f1Tex (RGBA textures) for the
-        //     per-stage feature warps. This runs once; the textures are read-only after this point.
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("feat expand: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.rgba4BufToRGBATex)
-            enc.setBuffer(p.f0Buf, offset: 0, index: 0)
-            enc.setTexture(p.f0Tex, index: 0)
-            dispatch2D(enc, conv.rgba4BufToRGBATex, gridW: intW, gridH: intH)
-            enc.setBuffer(p.f1Buf, offset: 0, index: 0)
-            enc.setTexture(p.f1Tex, index: 0)
-            dispatch2D(enc, conv.rgba4BufToRGBATex, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
-
-        // 4. Stages run at INTERNAL resolution.
-        //
-        // Ping-pong accumulator pattern for flow/mask (identical to v4.6):
-        //   Stage 0: write directly into flowAccBufA / maskAccBufA (no add).
-        //   Stage i>0: write raw into flowRawBuf / maskRawBuf; add(acc, raw) → opposite slot.
-        //
-        // Ping-pong for feat:
-        //   Stage 0: write into stageFeatBufA.
-        //   Stage 1: read from A → write into B.
-        //   Stage 2: read from B → write into A. Etc.
-
-        var accFlowTD: MPSGraphTensorData? = nil
-        var accMaskTD: MPSGraphTensorData? = nil
-        var accFlowBuf: MTLBuffer? = nil
-        var accMaskBuf: MTLBuffer? = nil
-        var accFeatTD: MPSGraphTensorData? = nil
-        var warped0IntTD: MPSGraphTensorData? = nil
-        var warped1IntTD: MPSGraphTensorData? = nil
-        var accIsInSlotA = true
-        var featIsInSlotA = true
-
-        // Per-stage feat raw output slot (written by stage executable, then ping-ponged).
-        // We reuse stageFeatBufA for the first stage's direct write and stageFeatBufB for the
-        // alternating destination; raw feat is written directly into the destination slot.
-        // (Unlike flow/mask, we don't need a separate "raw" buffer for feat because the
-        //  feat is carried forward, not accumulated — each stage's feat completely replaces
-        //  the previous stage's feat.)
-
-        for i in 0..<scaleList.count {
-            let stage = stageExecutables[i]
-
-            // Determine which feat buffer is the output for this stage.
-            let outFeatTD: MPSGraphTensorData
-            if i == 0 {
-                outFeatTD = featAccTD_A
-            } else {
-                outFeatTD = featIsInSlotA ? featAccTD_B : featAccTD_A
-            }
-
-            // Build the input table for this stage's executable.
-            let allInputPairs: [(MPSGraphTensor, MPSGraphTensorData)]
-            if i == 0 {
-                // Stage 0 inputs: [img0, img1, f0, f1, t]
-                allInputPairs = [
-                    (stage.inputTensors[0], img0IntTD),   // img0
-                    (stage.inputTensors[1], img1IntTD),   // img1
-                    (stage.inputTensors[2], f0TD),         // f0
-                    (stage.inputTensors[3], f1TD),         // f1
-                    (stage.inputTensors[4], tTD),          // t
-                ]
-            } else {
-                // Stage i>0 inputs: [img0, img1, t, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
-                // (img0/img1 are in orderedInputs but not fed to blockInput for i>0 — they are
-                //  still included in the feeds dict as they appear in orderedInputs.)
-                allInputPairs = [
-                    (stage.inputTensors[0], img0IntTD),    // img0 (unused in graph, satisfies feeds dict)
-                    (stage.inputTensors[1], img1IntTD),    // img1 (unused in graph, satisfies feeds dict)
-                    (stage.inputTensors[2], tTD),           // t
-                    (stage.inputTensors[3], warped0IntTD!), // warped0
-                    (stage.inputTensors[4], warped1IntTD!), // warped1
-                    (stage.inputTensors[5], wf0TD),         // wf0
-                    (stage.inputTensors[6], wf1TD),         // wf1
-                    (stage.inputTensors[7], accMaskTD!),    // prevMask
-                    (stage.inputTensors[8], accFeatTD!),    // prevFeat
-                    (stage.inputTensors[9], accFlowTD!),    // prevFlow
-                ]
-            }
-
-            let feedOrder = stage.executable.feedTensors ?? stage.inputTensors
-            let inputs: [MPSGraphTensorData] = feedOrder.map { feedTensor in
-                allInputPairs.first { $0.0 === feedTensor }!.1
-            }
-
-            if i == 0 {
-                // Stage 0: write directly into accumulator slot A.
-                _ = stage.executable.encode(to: mpsCB,
-                                             inputs: inputs,
-                                             results: [flowAccTD_A, maskAccTD_A, outFeatTD],
-                                             executionDescriptor: nil)
-                accFlowTD    = flowAccTD_A
-                accMaskTD    = maskAccTD_A
-                accFlowBuf   = p.flowAccBufA
-                accMaskBuf   = p.maskAccBufA
-                accFeatTD    = outFeatTD
-                accIsInSlotA = true
-                featIsInSlotA = true
-            } else {
-                // Stage 1+: write raw flow/mask into flowRawBuf/maskRawBuf, feat into outFeatTD.
-                _ = stage.executable.encode(to: mpsCB,
-                                             inputs: inputs,
-                                             results: [flowRawTD, maskRawTD, outFeatTD],
-                                             executionDescriptor: nil)
-
-                guard let prevFlowTD = accFlowTD, let prevMaskTD = accMaskTD else {
-                    throw IFNetError.dimensionsMismatch
-                }
-
-                let newFlowAccTD:  MPSGraphTensorData
-                let newMaskAccTD:  MPSGraphTensorData
-                let newFlowAccBuf: MTLBuffer
-                let newMaskAccBuf: MTLBuffer
-                if accIsInSlotA {
-                    newFlowAccTD  = flowAccTD_B
-                    newMaskAccTD  = maskAccTD_B
-                    newFlowAccBuf = p.flowAccBufB
-                    newMaskAccBuf = p.maskAccBufB
-                } else {
-                    newFlowAccTD  = flowAccTD_A
-                    newMaskAccTD  = maskAccTD_A
-                    newFlowAccBuf = p.flowAccBufA
-                    newMaskAccBuf = p.maskAccBufA
-                }
-
-                _ = addFlowExecutable.encode(to: mpsCB,
-                                              inputs: [prevFlowTD, flowRawTD],
-                                              results: [newFlowAccTD],
-                                              executionDescriptor: nil)
-                _ = addMaskExecutable.encode(to: mpsCB,
-                                              inputs: [prevMaskTD, maskRawTD],
-                                              results: [newMaskAccTD],
-                                              executionDescriptor: nil)
-
-                accFlowTD    = newFlowAccTD
-                accMaskTD    = newMaskAccTD
-                accFlowBuf   = newFlowAccBuf
-                accMaskBuf   = newMaskAccBuf
-                accFeatTD    = outFeatTD
-                accIsInSlotA = !accIsInSlotA
-                featIsInSlotA = !featIsInSlotA
-            }
-
-            // Per-stage debug dump (gated by RIFE_DUMP_DIR).
-            if let dumpDir = dumpDir {
-                let device = context.device
-                let intFlowBytes = intW * intH * 4 * 2
-                let intMaskBytes = intW * intH * 1 * 2
-                guard let flowStage = device.makeBuffer(length: intFlowBytes, options: .storageModeShared),
-                      let maskStage = device.makeBuffer(length: intMaskBytes, options: .storageModeShared) else {
-                    throw IFNetError.textureAllocationFailed
-                }
-                if let blitEnc = mpsCB.commandBuffer.makeBlitCommandEncoder() {
-                    blitEnc.copy(from: accFlowBuf!, sourceOffset: 0,
-                                 to: flowStage, destinationOffset: 0, size: intFlowBytes)
-                    blitEnc.copy(from: accMaskBuf!, sourceOffset: 0,
-                                 to: maskStage, destinationOffset: 0, size: intMaskBytes)
-                    blitEnc.endEncoding()
-                }
-                mpsCB.commit()
-                mpsCB.waitUntilCompleted()
-                let flowStageTD = MPSGraphTensorData(flowStage, shape: flowShape, dataType: .float16)
-                let maskStageTD = MPSGraphTensorData(maskStage, shape: maskShape, dataType: .float16)
-                Self.dumpStageActivations(stageIndex: i,
-                                          flow: flowStageTD,
-                                          mask: maskStageTD,
-                                          dumpDir: dumpDir)
-                guard let cb2 = queue.makeCommandBuffer() else {
-                    throw IFNetError.commandBufferFailed("dump: makeCommandBuffer failed")
-                }
-                mpsCB = MPSCommandBuffer(commandBuffer: cb2)
-            }
-
-            // Per-stage warp at INTERNAL res. Skip on the LAST stage — the final warp happens
-            // at FULL res after we upsample the accumulated flow/mask.
-            let isLastStage = (i == scaleList.count - 1)
-            if isLastStage { continue }
-
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("stage \(i) post-encoder failed")
-            }
-
-            // Split [1,intH,intW,4] flow buffer → 2 RG textures.
-            enc.setComputePipelineState(conv.flowSplit)
-            enc.setBuffer(accFlowBuf!, offset: 0, index: 0)
-            enc.setTexture(p.stageFlowTex0, index: 0)
-            enc.setTexture(p.stageFlowTex1, index: 1)
-            dispatch2D(enc, conv.flowSplit, gridW: intW, gridH: intH)
-
-            // Backward warps for images at internal res.
-            warp.encode(into: enc, source: p.srcTex0Int, flow: p.stageFlowTex0, output: p.stageWarpedTex0)
-            warp.encode(into: enc, source: p.srcTex1Int, flow: p.stageFlowTex1, output: p.stageWarpedTex1)
-
-            // Pack RGBA texture → fp16 RGB buffer for next stage feeds (warped images).
-            enc.setComputePipelineState(conv.rgbaTexToRGBBuf)
-            enc.setTexture(p.stageWarpedTex0, index: 0)
-            enc.setBuffer(p.stageWarped0Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-            enc.setTexture(p.stageWarpedTex1, index: 0)
-            enc.setBuffer(p.stageWarped1Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-
-            // v4.25: Backward warps for 4-ch encoder features at internal res.
-            // f0Tex/f1Tex were populated once (step 3d); stageWf0Tex/stageWf1Tex receive output.
-            warp.encode(into: enc, source: p.f0Tex, flow: p.stageFlowTex0, output: p.stageWf0Tex)
-            warp.encode(into: enc, source: p.f1Tex, flow: p.stageFlowTex1, output: p.stageWf1Tex)
-
-            // Pack 4-ch warped feature textures → 4-ch buffers for next stage's MPSGraph feeds.
-            enc.setComputePipelineState(conv.rgbaTexTo4ChBuf)
-            enc.setTexture(p.stageWf0Tex, index: 0)
-            enc.setBuffer(p.stageWf0Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
-            enc.setTexture(p.stageWf1Tex, index: 0)
-            enc.setBuffer(p.stageWf1Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
-
-            enc.endEncoding()
-
-            warped0IntTD = stageWarped0TD
-            warped1IntTD = stageWarped1TD
-        }
-
-        // 5. Promote final flow/mask to FULL res.
-        guard let _ = accFlowTD,
-              let _ = accMaskTD,
-              let finalFlowIntBuf = accFlowBuf else {
-            // No stages ran — convert img0 directly to output as a fallback.
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("fallback convert: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.rgbToBGRA)
-            enc.setBuffer(p.img0FullBuf, offset: 0, index: 0)
-            enc.setTexture(outTex, index: 0)
-            dispatch2D(enc, conv.rgbToBGRA, gridW: width, gridH: height)
-            enc.endEncoding()
-            mpsCB.commit()
-            mpsCB.waitUntilCompleted()
-            return
-        }
-
-        guard let resolvedMaskBuf = accMaskBuf else { throw IFNetError.dimensionsMismatch }
-
-        // 6. Final full-res warp + blend + BGRA writeout.
-        guard let finalEnc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-            throw IFNetError.commandBufferFailed("final warp encoder failed")
-        }
-        if useInternalScale {
-            finalEnc.setComputePipelineState(conv.flowUpsampleSplit)
-            finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-            var intDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            var valueScale: Float = Float(1.0 / internalScale)
-            finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
-            finalEnc.setBytes(&valueScale, length: MemoryLayout<Float>.size, index: 2)
-            finalEnc.setTexture(p.finalFlowTex0, index: 0)
-            finalEnc.setTexture(p.finalFlowTex1, index: 1)
-            dispatch2D(finalEnc, conv.flowUpsampleSplit, gridW: width, gridH: height)
-        } else {
-            finalEnc.setComputePipelineState(conv.flowSplit)
-            finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-            finalEnc.setTexture(p.finalFlowTex0, index: 0)
-            finalEnc.setTexture(p.finalFlowTex1, index: 1)
-            dispatch2D(finalEnc, conv.flowSplit, gridW: width, gridH: height)
-        }
-
-        warp.encodeToBuffer(into: finalEnc,
-                             source: p.srcTex0Full,
-                             flow: p.finalFlowTex0,
-                             output: p.finalWarped0Buf,
-                             width: width, height: height)
-        warp.encodeToBuffer(into: finalEnc,
-                             source: p.srcTex1Full,
-                             flow: p.finalFlowTex1,
-                             output: p.finalWarped1Buf,
-                             width: width, height: height)
-
-        if useInternalScale {
-            finalEnc.setComputePipelineState(conv.blendUpsampleMaskAndPack)
-            finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-            finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-            finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-            var intDimM: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            finalEnc.setBytes(&intDimM, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
-            finalEnc.setTexture(outTex, index: 0)
-            dispatch2D(finalEnc, conv.blendUpsampleMaskAndPack, gridW: width, gridH: height)
-        } else {
-            finalEnc.setComputePipelineState(conv.blendAndPack)
-            finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-            finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-            finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-            finalEnc.setTexture(outTex, index: 0)
-            dispatch2D(finalEnc, conv.blendAndPack, gridW: width, gridH: height)
-        }
-        finalEnc.endEncoding()
-
-        if gpuTimingEnabled {
-            let cbRef = mpsCB.commandBuffer
-            cbRef.addCompletedHandler { cb in
-                let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000
-                let kernelMs = (cb.kernelEndTime - cb.kernelStartTime) * 1000
-                let line = String(format: "[bench] gpu=%.2f ms kernel=%.2f ms\n", gpuMs, kernelMs)
-                FileHandle.standardError.write(Data(line.utf8))
-            }
-        }
-
-        mpsCB.commit()
-        mpsCB.waitUntilCompleted()
+    public func run(previous: CVPixelBuffer, current: CVPixelBuffer,
+                    output: CVPixelBuffer, timestep: Float = 0.5) throws {
+        try runPair(previous: previous, current: current, timesteps: [timestep], outputs: [output])
     }
 
-    // MARK: - Stream encoding
+    package func runPair(previous: CVPixelBuffer, current: CVPixelBuffer,
+                         timesteps: [Float], outputs: [CVPixelBuffer]) throws {
+        guard outputs.count == timesteps.count else { throw IFNetError.dimensionsMismatch }
+        let (a, b) = try pairSlots()
+        try infer(previous: previous, curr: current, a: a, b: b,
+                  timesteps: timesteps, destination: { outputs[$0] }, consume: { _, _ in })
+    }
 
-    /// Single-frame encode: BGRA→RGB (full res) → optional downsample → encoder Head.
-    /// Writes results into caller-provided buffers. No IFBlock stages run.
-    /// Single MTLCommandBuffer, committed once + waitUntilCompleted.
-    public func encodeFrame(frame:         CVPixelBuffer,
-                            featBufOut:    MTLBuffer,
-                            imgIntBufOut:  MTLBuffer,
-                            imgFullBufOut: MTLBuffer) throws {
-        let queue = context.commandQueue
+    private func complete(_ command: MPSCommandBuffer) throws {
+        let last = command.commandBuffer
+        command.commit()
+        command.waitUntilCompleted()
+        guard last.status == .completed else {
+            throw IFNetError.commandBufferFailed(last.error?.localizedDescription ?? "GPU command failed")
+        }
+    }
+
+    // Write the cache and warp texture in one pass. Only callers of the
+    // original low-level API need a packed full-resolution copy at lower tiers.
+    private func prepare(_ frame: CVPixelBuffer, slot: FrameSlot, on command: MPSCommandBuffer) throws {
+        let binding = try PixelBufferConvert.binding(from: frame, textureCache: textureCache)
+        command.commandBuffer.addCompletedHandler { _ in withExtendedLifetime((frame, binding.view)) {} }
+        let texture = binding.texture
+        guard let enc = command.commandBuffer.makeComputeCommandEncoder() else {
+            throw IFNetError.commandBufferFailed("Input conversion encoder failed")
+        }
         let conv = context.conversionKernels
-        let useInternalScale = internalScale != 1.0
-        let intW = internalWidth
-        let intH = internalHeight
+        var scale: Float = 1
+        var pack: UInt32 = slot.fullBuffer != nil || internalScale == 1 ? 1 : 0
+        enc.setComputePipelineState(conv.paddedRGB)
+        enc.setTexture(texture, index: 0)
+        enc.setTexture(slot.full, index: 1)
+        enc.setBuffer(slot.fullBuffer ?? slot.image, offset: 0, index: 0)
+        enc.setBytes(&scale, length: 4, index: 1)
+        enc.setBytes(&pack, length: 4, index: 2)
+        dispatch2D(enc, conv.paddedRGB, gridW: width, gridH: height)
+        if internalScale != 1 {
+            scale = Float(1 / internalScale)
+            pack = 1
+            enc.setTexture(slot.rgb, index: 1)
+            enc.setBuffer(slot.image, offset: 0, index: 0)
+            enc.setBytes(&scale, length: 4, index: 1)
+            enc.setBytes(&pack, length: 4, index: 2)
+            dispatch2D(enc, conv.paddedRGB, gridW: internalWidth, gridH: internalHeight)
+        }
+        enc.endEncoding()
+        encoderExecutable.encode(to: command, inputs: [slot.input], results: [slot.features], executionDescriptor: nil)
+        try expand(slot, includeImages: false, on: command)
+    }
 
-        let frameTex = try PixelBufferConvert.makeTexture(
-            from: frame, textureCache: textureCache)
+    private func expand(_ slot: FrameSlot, includeImages: Bool, on command: MPSCommandBuffer) throws {
+        guard let enc = command.commandBuffer.makeComputeCommandEncoder() else {
+            throw IFNetError.commandBufferFailed("Warp source encoder failed")
+        }
+        let conv = context.conversionKernels
+        if includeImages, let full = slot.fullBuffer {
+            enc.setComputePipelineState(conv.rgbBufToRGBATex)
+            enc.setBuffer(full, offset: 0, index: 0)
+            enc.setTexture(slot.full, index: 0)
+            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: width, gridH: height)
+            if internalScale != 1 {
+                enc.setBuffer(slot.image, offset: 0, index: 0)
+                enc.setTexture(slot.rgb, index: 0)
+                dispatch2D(enc, conv.rgbBufToRGBATex, gridW: internalWidth, gridH: internalHeight)
+            }
+        }
+        enc.setComputePipelineState(conv.rgba4BufToRGBATex)
+        enc.setBuffer(slot.featureBuffer, offset: 0, index: 0)
+        enc.setTexture(slot.featureTexture, index: 0)
+        dispatch2D(enc, conv.rgba4BufToRGBATex, gridW: internalWidth, gridH: internalHeight)
+        enc.endEncoding()
+    }
 
-        guard let cb = queue.makeCommandBuffer() else {
+    private func dispatch2D(_ enc: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState,
+                            gridW: Int, gridH: Int) {
+        let w = pipeline.threadExecutionWidth
+        let h = min(8, pipeline.maxTotalThreadsPerThreadgroup / w)
+        enc.dispatchThreadgroups(MTLSize(width: (gridW+w-1)/w, height: (gridH+h-1)/h, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+    }
+
+    public func encodeFrame(frame: CVPixelBuffer, featBufOut: MTLBuffer,
+                            imgIntBufOut: MTLBuffer, imgFullBufOut: MTLBuffer) throws {
+        let slot = try pairSlots().0.binding(image: imgIntBufOut, full: imgFullBufOut, features: featBufOut)
+        try encodeFrame(frame, into: slot)
+    }
+
+    package func encodeFrame(_ frame: CVPixelBuffer, into slot: FrameSlot) throws {
+        guard let cb = context.commandQueue.makeCommandBuffer() else {
             throw IFNetError.commandBufferFailed("makeCommandBuffer failed")
         }
-        let mpsCB = MPSCommandBuffer(commandBuffer: cb)
-
-        // Helper: dispatch a compute kernel grid covering the given dims.
-        func dispatch2D(_ enc: MTLComputeCommandEncoder,
-                        _ pipeline: MTLComputePipelineState,
-                        gridW: Int, gridH: Int) {
-            let w = pipeline.threadExecutionWidth
-            let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / w)
-            let tg = MTLSize(width: w, height: h, depth: 1)
-            let groups = MTLSize(
-                width:  (gridW + w - 1) / w,
-                height: (gridH + h - 1) / h,
-                depth: 1)
-            enc.dispatchThreadgroups(groups, threadsPerThreadgroup: tg)
-        }
-
-        // 1. Full-res BGRA → RGB packed buffer.
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("encodeFrame BGRA→RGB: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.bgraToRGB)
-            enc.setTexture(frameTex, index: 0)
-            enc.setBuffer(imgFullBufOut, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraToRGB, gridW: width, gridH: height)
-            enc.endEncoding()
-        }
-
-        // 2. Internal-res RGB packed buffer (downsample, only when scale != 1).
-        if useInternalScale {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("encodeFrame downsample: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.bgraDownsampleToRGB)
-            var invScale: Float = Float(1.0 / internalScale)
-            var outDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            enc.setBytes(&invScale, length: MemoryLayout<Float>.size, index: 1)
-            enc.setBytes(&outDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
-            enc.setTexture(frameTex, index: 0)
-            enc.setBuffer(imgIntBufOut, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraDownsampleToRGB, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
-        // (when internalScale == 1, the caller passes the same MTLBuffer for
-        //  imgIntBufOut and imgFullBufOut; step 1 already wrote it.)
-
-        // 3. Encoder Head.
-        let intRGBShape:   [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 3]
-        let intFeat4Shape: [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 4]
-        let imgIntTD = MPSGraphTensorData(imgIntBufOut, shape: intRGBShape,   dataType: .float16)
-        let featTD   = MPSGraphTensorData(featBufOut,   shape: intFeat4Shape, dataType: .float16)
-        encoderExecutable.encode(to: mpsCB,
-                                  inputs: [imgIntTD],
-                                  results: [featTD],
-                                  executionDescriptor: nil)
-
-        mpsCB.commit()
-        mpsCB.waitUntilCompleted()
+        defer { CVMetalTextureCacheFlush(textureCache, 0) }
+        let command = MPSCommandBuffer(commandBuffer: cb)
+        try prepare(frame, slot: slot, on: command)
+        try complete(command)
     }
 
     // MARK: - Stream inference
@@ -943,22 +510,25 @@ public final class IFNetGraph {
     /// prev*Buf are caller-provided buffers populated from a prior encodeFrame
     /// or runStream call (no encoder runs on prev). Encoder runs only on curr,
     /// writing to curr*Buf. All 5 IFBlock stages, final warp+blend, and BGRA
-    /// writeout proceed normally. Single MTLCommandBuffer, committed once.
+    /// writeout share one prepared pair and finish each timestep in order.
     public func runStream(curr:           CVPixelBuffer,
                           prevFeatBuf:    MTLBuffer, currFeatBuf:    MTLBuffer,
                           prevImgIntBuf:  MTLBuffer, currImgIntBuf:  MTLBuffer,
                           prevImgFullBuf: MTLBuffer, currImgFullBuf: MTLBuffer,
                           timesteps:      [Float],
                           outputs:        [CVPixelBuffer]) throws {
-        precondition(timesteps.count == outputs.count,
-                     "timesteps and outputs must have matching counts")
-        // 输出可以裁剪，但不得超出完整推理网格。
-        guard outputs.allSatisfy({ output in
-            let w = CVPixelBufferGetWidth(output), h = CVPixelBufferGetHeight(output)
-            return (w == width && h == height) || (supportsCroppedOutput && w <= width && h <= height)
-        }) else {
-            throw IFNetError.dimensionsMismatch
-        }
+        guard outputs.count == timesteps.count else { throw IFNetError.dimensionsMismatch }
+        let slots = try pairSlots()
+        let a = slots.0.binding(image: prevImgIntBuf, full: prevImgFullBuf, features: prevFeatBuf)
+        let b = slots.1.binding(image: currImgIntBuf, full: currImgFullBuf, features: currFeatBuf)
+        try infer(previous: nil, curr: curr, a: a, b: b,
+                  timesteps: timesteps, destination: { outputs[$0] }, consume: { _, _ in })
+    }
+
+    package func infer(previous: CVPixelBuffer?, curr: CVPixelBuffer, a: FrameSlot, b: FrameSlot,
+                          timesteps:      [Float],
+                          destination: (Int) throws -> CVPixelBuffer,
+                          consume: (Int, CVPixelBuffer) throws -> Void) throws {
         for t in timesteps {
             precondition(t > 0 && t < 1,
                          "timestep \(t) out of (0, 1)")
@@ -974,458 +544,294 @@ public final class IFNetGraph {
                 FileHandle.standardError.write(Data(String(format: "[bench] stream inference: %.2f ms\n", ms).utf8))
             }
         }
-        let gpuTimingEnabled = verbose
+        let profileStages = ProcessInfo.processInfo.environment["RIFE_PROFILE_STAGES"] == "1"
         let queue = context.commandQueue
         let conv = context.conversionKernels
-        let warp = context.warpKernel
         let p = pool
 
-        let useInternalScale = internalScale != 1.0
         let intW = internalWidth
         let intH = internalHeight
 
-        // 1. Pixel-buffer-backed MTLTextures for curr input only.
-        //    Outputs are bound per-timestep inside the multi-output loop.
-        let currTex = try PixelBufferConvert.makeTexture(from: curr, textureCache: textureCache)
-
+        defer { CVMetalTextureCacheFlush(textureCache, 0) }
         // 2. Tensor data wrappers.
         let flowShape:    [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 4]
         let maskShape:    [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 1]
-        let intRGBShape:  [NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 3]
-        let intFeat4Shape:[NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 4]
-        let intFeat8Shape:[NSNumber] = [1, NSNumber(value: intH), NSNumber(value: intW), 8]
 
-        // Bind caller-provided prev/curr buffers for the prev/curr image and feat tensors.
-        let img0IntTD = MPSGraphTensorData(prevImgIntBuf, shape: intRGBShape, dataType: .float16)
-        let img1IntTD = MPSGraphTensorData(currImgIntBuf, shape: intRGBShape, dataType: .float16)
-        let tTD       = MPSGraphTensorData(p.tBuf,        shape: maskShape,   dataType: .float16)
-
-        let f0TD = MPSGraphTensorData(prevFeatBuf, shape: intFeat4Shape, dataType: .float16)
-        let f1TD = MPSGraphTensorData(currFeatBuf, shape: intFeat4Shape, dataType: .float16)
+        let img0IntTD = a.input, img1IntTD = b.input
+        let f0TD = a.features, f1TD = b.features
+        let tTD = pool.tensor(p.tBuf, 1)
 
         // Warped feature tensor-data (filled per-stage).
-        let wf0TD = MPSGraphTensorData(p.stageWf0Buf, shape: intFeat4Shape, dataType: .float16)
-        let wf1TD = MPSGraphTensorData(p.stageWf1Buf, shape: intFeat4Shape, dataType: .float16)
+        let wf0TD = pool.tensor(p.stageWf0Buf, 4)
+        let wf1TD = pool.tensor(p.stageWf1Buf, 4)
 
         // Flow/mask ping-pong accumulators.
-        let flowAccTD_A = MPSGraphTensorData(p.flowAccBufA, shape: flowShape, dataType: .float16)
-        let maskAccTD_A = MPSGraphTensorData(p.maskAccBufA, shape: maskShape, dataType: .float16)
-        let flowAccTD_B = MPSGraphTensorData(p.flowAccBufB, shape: flowShape, dataType: .float16)
-        let maskAccTD_B = MPSGraphTensorData(p.maskAccBufB, shape: maskShape, dataType: .float16)
-        let flowRawTD   = MPSGraphTensorData(p.flowRawBuf,  shape: flowShape, dataType: .float16)
-        let maskRawTD   = MPSGraphTensorData(p.maskRawBuf,  shape: maskShape, dataType: .float16)
+        let flowAccTD_A = pool.tensor(p.flowAccBufA, 4)
+        let maskAccTD_A = pool.tensor(p.maskAccBufA, 1)
+        let flowAccTD_B = pool.tensor(p.flowAccBufB, 4)
+        let maskAccTD_B = pool.tensor(p.maskAccBufB, 1)
+        let flowRawTD   = pool.tensor(p.flowRawBuf, 4)
+        let maskRawTD   = pool.tensor(p.maskRawBuf, 1)
 
         // Feat ping-pong accumulators.
-        let featAccTD_A = MPSGraphTensorData(p.stageFeatBufA, shape: intFeat8Shape, dataType: .float16)
-        let featAccTD_B = MPSGraphTensorData(p.stageFeatBufB, shape: intFeat8Shape, dataType: .float16)
+        let featAccTD_A = pool.tensor(p.stageFeatBufA, 8)
+        let featAccTD_B = pool.tensor(p.stageFeatBufB, 8)
 
-        let stageWarped0TD = MPSGraphTensorData(p.stageWarped0Buf, shape: intRGBShape, dataType: .float16)
-        let stageWarped1TD = MPSGraphTensorData(p.stageWarped1Buf, shape: intRGBShape, dataType: .float16)
+        let stageWarped0TD = pool.tensor(p.stageWarped0Buf, 3)
+        let stageWarped1TD = pool.tensor(p.stageWarped1Buf, 3)
 
-        // 3. Single command buffer for the whole inference.
+        // MPSGraph may internally commit and continue between encodes.
         guard let cb = queue.makeCommandBuffer() else {
             throw IFNetError.commandBufferFailed("makeCommandBuffer failed")
         }
         var mpsCB = MPSCommandBuffer(commandBuffer: cb)
 
-        // Helper: dispatch a compute kernel grid covering the given dims.
-        func dispatch2D(_ enc: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState,
-                        gridW: Int, gridH: Int) {
-            let w = pipeline.threadExecutionWidth
-            let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / w)
-            let tg = MTLSize(width: w, height: h, depth: 1)
-            let groups = MTLSize(
-                width:  (gridW + w - 1) / w,
-                height: (gridH + h - 1) / h,
-                depth: 1
-            )
-            enc.dispatchThreadgroups(groups, threadsPerThreadgroup: tg)
+        var first = cb
+        // Optional isolated stage timings. Fences perturb throughput, so this
+        // is deliberately separate from ordinary release benchmarks.
+        func mark(_ label: String) throws {
+            let last = mpsCB.commandBuffer
+            try complete(mpsCB)
+            let ms = (last.gpuEndTime - first.gpuStartTime) * 1000
+            FileHandle.standardError.write(Data(String(format: "[stage] %@ %.3f ms\n", label, ms).utf8))
+            guard let next = queue.makeCommandBuffer() else { throw IFNetError.textureAllocationFailed }
+            first = next
+            mpsCB = MPSCommandBuffer(commandBuffer: next)
         }
-
-        // 3a. Full-res BGRA → RGB packed buffer (curr only; prev was written by a prior call) +
-        //     expand BOTH prev and curr full-res RGB buffers to RGBA textures (warp source).
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("input convert: makeComputeCommandEncoder failed")
-            }
-            // BGRA → RGB on curr only.
-            enc.setComputePipelineState(conv.bgraToRGB)
-            enc.setTexture(currTex, index: 0)
-            enc.setBuffer(currImgFullBuf, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraToRGB, gridW: width, gridH: height)
-
-            // RGB-buf → RGBA texture for BOTH prev and curr (pool textures are scratch,
-            // refreshed every call regardless of which side the underlying buf came from).
-            enc.setComputePipelineState(conv.rgbBufToRGBATex)
-            enc.setBuffer(prevImgFullBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex0Full, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: width, gridH: height)
-            enc.setBuffer(currImgFullBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex1Full, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: width, gridH: height)
-            enc.endEncoding()
+        if let previous {
+            try prepare(previous, slot: a, on: mpsCB)
+        } else if a.fullBuffer != nil {
+            // External callers provide only packed buffers, not texture caches.
+            try expand(a, includeImages: true, on: mpsCB)
         }
+        try prepare(curr, slot: b, on: mpsCB)
 
-        // 3b. Internal-res RGB packed buffer (downsample on curr only) +
-        //     RGBA texture expansion for BOTH prev and curr internal-res buffers.
-        if useInternalScale {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("downsample fused: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.bgraDownsampleToRGB)
-            var invScale: Float = Float(1.0 / internalScale)
-            var outDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            enc.setBytes(&invScale, length: MemoryLayout<Float>.size, index: 1)
-            enc.setBytes(&outDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
-            enc.setTexture(currTex, index: 0)
-            enc.setBuffer(currImgIntBuf, offset: 0, index: 0)
-            dispatch2D(enc, conv.bgraDownsampleToRGB, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("internal expand: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.rgbBufToRGBATex)
-            enc.setBuffer(prevImgIntBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex0Int, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: intW, gridH: intH)
-            enc.setBuffer(currImgIntBuf, offset: 0, index: 0)
-            enc.setTexture(p.srcTex1Int, index: 0)
-            dispatch2D(enc, conv.rgbBufToRGBATex, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
+        if profileStages { try mark("prepare") }
 
-        // 3c. Encoder Head on CURR ONLY (prev's feat was computed on a previous call).
-        encoderExecutable.encode(to: mpsCB,
-                                  inputs: [img1IntTD],
-                                  results: [f1TD],
-                                  executionDescriptor: nil)
-
-        // 3d. Expand prev/curr feat buffers (4-ch fp16) → f0Tex/f1Tex (RGBA textures) for
-        //     per-stage feature warps. Both expansions run each call (pool textures are scratch).
-        do {
-            guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("feat expand: makeComputeCommandEncoder failed")
-            }
-            enc.setComputePipelineState(conv.rgba4BufToRGBATex)
-            enc.setBuffer(prevFeatBuf, offset: 0, index: 0)
-            enc.setTexture(p.f0Tex, index: 0)
-            dispatch2D(enc, conv.rgba4BufToRGBATex, gridW: intW, gridH: intH)
-            enc.setBuffer(currFeatBuf, offset: 0, index: 0)
-            enc.setTexture(p.f1Tex, index: 0)
-            dispatch2D(enc, conv.rgba4BufToRGBATex, gridW: intW, gridH: intH)
-            enc.endEncoding()
-        }
-
-        // 4. Per-timestep: set t, run all 5 stages, then full-res warp+blend+writeout.
-        //    Mirrors `interpolate(timesteps:)` which calls run() per timestep.
-        //    Encoder Head + RGB conversions + texture expansions above are timestep-independent
-        //    and run once. For multi-timestep we must commit the prep work first so the
-        //    fresh cb in iteration 1+ sees populated pool textures.
-        let multiTimestep = timesteps.count > 1
-        if multiTimestep {
-            mpsCB.commit()
-            mpsCB.waitUntilCompleted()
-        }
-
+        // Bound temporary graph resources to one timestep. The first command
+        // includes both input encodes. Subsequent steps reuse the prepared data.
         for (outIdx, t) in timesteps.enumerated() {
-            pool.setTimestep(t)
-            if multiTimestep {
-                guard let cb2 = queue.makeCommandBuffer() else {
-                    throw IFNetError.commandBufferFailed("per-timestep makeCommandBuffer failed")
+            try autoreleasepool {
+                let output = try destination(outIdx)
+                let w = CVPixelBufferGetWidth(output), h = CVPixelBufferGetHeight(output)
+                guard w <= width, h <= height else {
+                    throw IFNetError.dimensionsMismatch
                 }
-                mpsCB = MPSCommandBuffer(commandBuffer: cb2)
-            }
-
-            var accFlowTD: MPSGraphTensorData? = nil
-            var accMaskTD: MPSGraphTensorData? = nil
-            var accFlowBuf: MTLBuffer? = nil
-            var accMaskBuf: MTLBuffer? = nil
-            var accFeatTD: MPSGraphTensorData? = nil
-            var warped0IntTD: MPSGraphTensorData? = nil
-            var warped1IntTD: MPSGraphTensorData? = nil
-            var accIsInSlotA = true
-            var featIsInSlotA = true
-
-            for i in 0..<scaleList.count {
-                let stage = stageExecutables[i]
-
-                let outFeatTD: MPSGraphTensorData
-                if i == 0 {
-                    outFeatTD = featAccTD_A
-                } else {
-                    outFeatTD = featIsInSlotA ? featAccTD_B : featAccTD_A
+                let binding = try PixelBufferConvert.binding(from: output, textureCache: textureCache)
+                let outTex = binding.texture
+                defer {
+                    withExtendedLifetime(binding.view) {}
+                    CVMetalTextureCacheFlush(textureCache, 0)
                 }
-
-                let allInputPairs: [(MPSGraphTensor, MPSGraphTensorData)]
-                if i == 0 {
-                    allInputPairs = [
-                        (stage.inputTensors[0], img0IntTD),   // img0 (prev)
-                        (stage.inputTensors[1], img1IntTD),   // img1 (curr)
-                        (stage.inputTensors[2], f0TD),         // f0 (prev feat)
-                        (stage.inputTensors[3], f1TD),         // f1 (curr feat)
-                        (stage.inputTensors[4], tTD),          // t
-                    ]
-                } else {
-                    allInputPairs = [
-                        (stage.inputTensors[0], img0IntTD),    // img0 (unused in graph)
-                        (stage.inputTensors[1], img1IntTD),    // img1 (unused in graph)
-                        (stage.inputTensors[2], tTD),           // t
-                        (stage.inputTensors[3], warped0IntTD!), // warped0
-                        (stage.inputTensors[4], warped1IntTD!), // warped1
-                        (stage.inputTensors[5], wf0TD),         // wf0
-                        (stage.inputTensors[6], wf1TD),         // wf1
-                        (stage.inputTensors[7], accMaskTD!),    // prevMask
-                        (stage.inputTensors[8], accFeatTD!),    // prevFeat
-                        (stage.inputTensors[9], accFlowTD!),    // prevFlow
-                    ]
-                }
-
-                let feedOrder = stage.executable.feedTensors ?? stage.inputTensors
-                let inputs: [MPSGraphTensorData] = feedOrder.map { feedTensor in
-                    allInputPairs.first { $0.0 === feedTensor }!.1
-                }
-
-                if i == 0 {
-                    _ = stage.executable.encode(to: mpsCB,
-                                                 inputs: inputs,
-                                                 results: [flowAccTD_A, maskAccTD_A, outFeatTD],
-                                                 executionDescriptor: nil)
-                    accFlowTD    = flowAccTD_A
-                    accMaskTD    = maskAccTD_A
-                    accFlowBuf   = p.flowAccBufA
-                    accMaskBuf   = p.maskAccBufA
-                    accFeatTD    = outFeatTD
-                    accIsInSlotA = true
-                    featIsInSlotA = true
-                } else {
-                    _ = stage.executable.encode(to: mpsCB,
-                                                 inputs: inputs,
-                                                 results: [flowRawTD, maskRawTD, outFeatTD],
-                                                 executionDescriptor: nil)
-
-                    guard let prevFlowTD = accFlowTD, let prevMaskTD = accMaskTD else {
-                        throw IFNetError.dimensionsMismatch
+                if outIdx > 0 {
+                    guard let next = queue.makeCommandBuffer() else {
+                        throw IFNetError.commandBufferFailed("per-timestep makeCommandBuffer failed")
                     }
+                    first = next
+                    mpsCB = MPSCommandBuffer(commandBuffer: next)
+                }
+                guard let fill = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
+                    throw IFNetError.commandBufferFailed("Timestep encoder failed")
+                }
+                var bits = HalfPrecision.floatToBits(t)
+                fill.setComputePipelineState(conv.fillTimestep)
+                fill.setBuffer(pool.tBuf, offset: 0, index: 0)
+                fill.setBytes(&bits, length: 2, index: 1)
+                // Both internal dimensions are multiples of 32.
+                fill.dispatchThreadgroups(MTLSize(width: intW*intH/256, height: 1, depth: 1),
+                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                fill.endEncoding()
 
-                    let newFlowAccTD:  MPSGraphTensorData
-                    let newMaskAccTD:  MPSGraphTensorData
-                    let newFlowAccBuf: MTLBuffer
-                    let newMaskAccBuf: MTLBuffer
-                    if accIsInSlotA {
-                        newFlowAccTD  = flowAccTD_B
-                        newMaskAccTD  = maskAccTD_B
-                        newFlowAccBuf = p.flowAccBufB
-                        newMaskAccBuf = p.maskAccBufB
+                var accFlowTD: MPSGraphTensorData? = nil
+                var accMaskTD: MPSGraphTensorData? = nil
+                var accFlowBuf: MTLBuffer? = nil
+                var accMaskBuf: MTLBuffer? = nil
+                var accFeatTD: MPSGraphTensorData? = nil
+                var warped0IntTD: MPSGraphTensorData? = nil
+                var warped1IntTD: MPSGraphTensorData? = nil
+                var accIsInSlotA = true
+                var featIsInSlotA = true
+
+                for i in 0..<scaleList.count {
+                    let stage = stageExecutables[i]
+
+                    let outFeatTD: MPSGraphTensorData
+                    if i == 0 {
+                        outFeatTD = featAccTD_A
                     } else {
-                        newFlowAccTD  = flowAccTD_A
-                        newMaskAccTD  = maskAccTD_A
-                        newFlowAccBuf = p.flowAccBufA
-                        newMaskAccBuf = p.maskAccBufA
+                        outFeatTD = featIsInSlotA ? featAccTD_B : featAccTD_A
                     }
 
-                    if var rounding = accumulationRounding {
-                        guard let encoder = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                            throw IFNetError.commandBufferFailed("flow/mask accumulation encoder failed")
+                    let bindings = i == 0
+                        ? [img0IntTD, img1IntTD, f0TD, f1TD, tTD]
+                        : [tTD, warped0IntTD!, warped1IntTD!, wf0TD, wf1TD, accMaskTD!, accFeatTD!, accFlowTD!]
+                    let inputs = stage.feedIndices.map { bindings[$0] }
+                    var results = i == 0 ? [flowAccTD_A, maskAccTD_A] : [flowRawTD, maskRawTD]
+                    if stage.writesFeatures { results.append(outFeatTD) }
+                    stage.executable.encode(to: mpsCB, inputs: inputs, results: results, executionDescriptor: nil)
+
+                    if i == 0 {
+                        accFlowTD    = flowAccTD_A
+                        accMaskTD    = maskAccTD_A
+                        accFlowBuf   = p.flowAccBufA
+                        accMaskBuf   = p.maskAccBufA
+                        accFeatTD    = outFeatTD
+                        accIsInSlotA = true
+                        featIsInSlotA = true
+                    } else {
+
+                        guard let prevFlowTD = accFlowTD, let prevMaskTD = accMaskTD else {
+                            throw IFNetError.dimensionsMismatch
                         }
-                        encoder.setComputePipelineState(conv.accumulateFlowMask)
-                        encoder.setBuffer(accFlowBuf!, offset: 0, index: 0)
-                        encoder.setBuffer(p.flowRawBuf, offset: 0, index: 1)
-                        encoder.setBuffer(newFlowAccBuf, offset: 0, index: 2)
-                        encoder.setBuffer(accMaskBuf!, offset: 0, index: 3)
-                        encoder.setBuffer(p.maskRawBuf, offset: 0, index: 4)
-                        encoder.setBuffer(newMaskAccBuf, offset: 0, index: 5)
-                        var dimensions = SIMD2<UInt32>(UInt32(intW), UInt32(intH))
-                        encoder.setBytes(&dimensions, length: MemoryLayout<SIMD2<UInt32>>.size, index: 6)
-                        encoder.setBytes(&rounding, length: MemoryLayout<SIMD2<UInt32>>.size, index: 7)
-                        dispatch2D(encoder, conv.accumulateFlowMask, gridW: intW, gridH: intH)
-                        encoder.endEncoding()
-                    } else {
-                        _ = addFlowExecutable.encode(to: mpsCB,
-                                                      inputs: [prevFlowTD, flowRawTD],
-                                                      results: [newFlowAccTD],
-                                                      executionDescriptor: nil)
-                        _ = addMaskExecutable.encode(to: mpsCB,
-                                                      inputs: [prevMaskTD, maskRawTD],
-                                                      results: [newMaskAccTD],
-                                                      executionDescriptor: nil)
+
+                        let newFlowAccTD:  MPSGraphTensorData
+                        let newMaskAccTD:  MPSGraphTensorData
+                        let newFlowAccBuf: MTLBuffer
+                        let newMaskAccBuf: MTLBuffer
+                        if accIsInSlotA {
+                            newFlowAccTD  = flowAccTD_B
+                            newMaskAccTD  = maskAccTD_B
+                            newFlowAccBuf = p.flowAccBufB
+                            newMaskAccBuf = p.maskAccBufB
+                        } else {
+                            newFlowAccTD  = flowAccTD_A
+                            newMaskAccTD  = maskAccTD_A
+                            newFlowAccBuf = p.flowAccBufA
+                            newMaskAccBuf = p.maskAccBufA
+                        }
+
+                        if var rounding = accumulationRounding {
+                            guard let encoder = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
+                                throw IFNetError.commandBufferFailed("flow/mask accumulation encoder failed")
+                            }
+                            encoder.setComputePipelineState(conv.accumulateFlowMask)
+                            encoder.setBuffer(accFlowBuf!, offset: 0, index: 0)
+                            encoder.setBuffer(p.flowRawBuf, offset: 0, index: 1)
+                            encoder.setBuffer(newFlowAccBuf, offset: 0, index: 2)
+                            encoder.setBuffer(accMaskBuf!, offset: 0, index: 3)
+                            encoder.setBuffer(p.maskRawBuf, offset: 0, index: 4)
+                            encoder.setBuffer(newMaskAccBuf, offset: 0, index: 5)
+                            var dimensions = SIMD2<UInt32>(UInt32(intW), UInt32(intH))
+                            encoder.setBytes(&dimensions, length: MemoryLayout<SIMD2<UInt32>>.size, index: 6)
+                            encoder.setBytes(&rounding, length: MemoryLayout<SIMD2<UInt32>>.size, index: 7)
+                            dispatch2D(encoder, conv.accumulateFlowMask, gridW: intW, gridH: intH)
+                            encoder.endEncoding()
+                        } else {
+                            _ = addFlowExecutable.encode(to: mpsCB,
+                                                          inputs: [prevFlowTD, flowRawTD],
+                                                          results: [newFlowAccTD],
+                                                          executionDescriptor: nil)
+                            _ = addMaskExecutable.encode(to: mpsCB,
+                                                          inputs: [prevMaskTD, maskRawTD],
+                                                          results: [newMaskAccTD],
+                                                          executionDescriptor: nil)
+                        }
+
+                        accFlowTD    = newFlowAccTD
+                        accMaskTD    = newMaskAccTD
+                        accFlowBuf   = newFlowAccBuf
+                        accMaskBuf   = newMaskAccBuf
+                        accFeatTD    = outFeatTD
+                        accIsInSlotA = !accIsInSlotA
+                        featIsInSlotA = !featIsInSlotA
                     }
 
-                    accFlowTD    = newFlowAccTD
-                    accMaskTD    = newMaskAccTD
-                    accFlowBuf   = newFlowAccBuf
-                    accMaskBuf   = newMaskAccBuf
-                    accFeatTD    = outFeatTD
-                    accIsInSlotA = !accIsInSlotA
-                    featIsInSlotA = !featIsInSlotA
-                }
-
-                if let dumpDir = dumpDir {
-                    let device = context.device
-                    let intFlowBytes = intW * intH * 4 * 2
-                    let intMaskBytes = intW * intH * 1 * 2
-                    guard let flowStage = device.makeBuffer(length: intFlowBytes, options: .storageModeShared),
-                          let maskStage = device.makeBuffer(length: intMaskBytes, options: .storageModeShared) else {
-                        throw IFNetError.textureAllocationFailed
+                    if profileStages { try mark("block\(i)") }
+                    if let dumpDir = dumpDir {
+                        let device = context.device
+                        let intFlowBytes = intW * intH * 4 * 2
+                        let intMaskBytes = intW * intH * 1 * 2
+                        guard let flowStage = device.makeBuffer(length: intFlowBytes, options: .storageModeShared),
+                              let maskStage = device.makeBuffer(length: intMaskBytes, options: .storageModeShared) else {
+                            throw IFNetError.textureAllocationFailed
+                        }
+                        if let blitEnc = mpsCB.commandBuffer.makeBlitCommandEncoder() {
+                            blitEnc.copy(from: accFlowBuf!, sourceOffset: 0,
+                                         to: flowStage, destinationOffset: 0, size: intFlowBytes)
+                            blitEnc.copy(from: accMaskBuf!, sourceOffset: 0,
+                                         to: maskStage, destinationOffset: 0, size: intMaskBytes)
+                            blitEnc.endEncoding()
+                        }
+                        try complete(mpsCB)
+                        let flowStageTD = MPSGraphTensorData(flowStage, shape: flowShape, dataType: .float16)
+                        let maskStageTD = MPSGraphTensorData(maskStage, shape: maskShape, dataType: .float16)
+                        Self.dumpStageActivations(stageIndex: i,
+                                                  flow: flowStageTD,
+                                                  mask: maskStageTD,
+                                                  dumpDir: dumpDir)
+                        guard let cb2 = queue.makeCommandBuffer() else {
+                            throw IFNetError.commandBufferFailed("dump: makeCommandBuffer failed")
+                        }
+                        mpsCB = MPSCommandBuffer(commandBuffer: cb2)
                     }
-                    if let blitEnc = mpsCB.commandBuffer.makeBlitCommandEncoder() {
-                        blitEnc.copy(from: accFlowBuf!, sourceOffset: 0,
-                                     to: flowStage, destinationOffset: 0, size: intFlowBytes)
-                        blitEnc.copy(from: accMaskBuf!, sourceOffset: 0,
-                                     to: maskStage, destinationOffset: 0, size: intMaskBytes)
-                        blitEnc.endEncoding()
+
+                    let isLastStage = (i == scaleList.count - 1)
+                    if isLastStage { continue }
+
+                    guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
+                        throw IFNetError.commandBufferFailed("stage \(i) post-encoder failed")
                     }
-                    mpsCB.commit()
-                    mpsCB.waitUntilCompleted()
-                    let flowStageTD = MPSGraphTensorData(flowStage, shape: flowShape, dataType: .float16)
-                    let maskStageTD = MPSGraphTensorData(maskStage, shape: maskShape, dataType: .float16)
-                    Self.dumpStageActivations(stageIndex: i,
-                                              flow: flowStageTD,
-                                              mask: maskStageTD,
-                                              dumpDir: dumpDir)
-                    guard let cb2 = queue.makeCommandBuffer() else {
-                        throw IFNetError.commandBufferFailed("dump: makeCommandBuffer failed")
+
+                    enc.setComputePipelineState(conv.warpStage)
+                    enc.setTextures([a.rgb, b.rgb, a.featureTexture, b.featureTexture], range: 0..<4)
+                    enc.setBuffer(accFlowBuf, offset: 0, index: 0)
+                    enc.setBuffer(p.stageWarped0Buf, offset: 0, index: 1)
+                    enc.setBuffer(p.stageWarped1Buf, offset: 0, index: 2)
+                    enc.setBuffer(p.stageWf0Buf, offset: 0, index: 3)
+                    enc.setBuffer(p.stageWf1Buf, offset: 0, index: 4)
+                    dispatch2D(enc, conv.warpStage, gridW: intW, gridH: intH)
+                    enc.endEncoding()
+
+                    if profileStages { try mark("warp\(i)") }
+                    warped0IntTD = stageWarped0TD
+                    warped1IntTD = stageWarped1TD
+                }
+
+                // 5. Final flow/mask + full-res warp + blend + writeout for THIS timestep.
+                guard let _ = accFlowTD,
+                      let _ = accMaskTD,
+                      let finalFlowIntBuf = accFlowBuf else {
+                    // Empty scale list: preserve the previous image.
+                    guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
+                        throw IFNetError.commandBufferFailed("Fallback encoder failed")
                     }
-                    mpsCB = MPSCommandBuffer(commandBuffer: cb2)
+                    enc.setComputePipelineState(conv.copyRGB)
+                    enc.setTexture(a.full, index: 0)
+                    enc.setTexture(outTex, index: 1)
+                    dispatch2D(enc, conv.copyRGB, gridW: w, gridH: h)
+                    enc.endEncoding()
+                    try complete(mpsCB)
+                    return try consume(outIdx, output)
                 }
 
-                let isLastStage = (i == scaleList.count - 1)
-                if isLastStage { continue }
+                guard let resolvedMaskBuf = accMaskBuf else { throw IFNetError.dimensionsMismatch }
 
-                guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                    throw IFNetError.commandBufferFailed("stage \(i) post-encoder failed")
+                // 6. Full-res warp + blend + BGRA writeout.
+
+                guard let finalEnc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
+                    throw IFNetError.commandBufferFailed("final warp encoder failed")
                 }
-
-                enc.setComputePipelineState(conv.flowSplit)
-                enc.setBuffer(accFlowBuf!, offset: 0, index: 0)
-                enc.setTexture(p.stageFlowTex0, index: 0)
-                enc.setTexture(p.stageFlowTex1, index: 1)
-                dispatch2D(enc, conv.flowSplit, gridW: intW, gridH: intH)
-
-                warp.encode(into: enc, source: p.srcTex0Int, flow: p.stageFlowTex0, output: p.stageWarpedTex0)
-                warp.encode(into: enc, source: p.srcTex1Int, flow: p.stageFlowTex1, output: p.stageWarpedTex1)
-
-                enc.setComputePipelineState(conv.rgbaTexToRGBBuf)
-                enc.setTexture(p.stageWarpedTex0, index: 0)
-                enc.setBuffer(p.stageWarped0Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-                enc.setTexture(p.stageWarpedTex1, index: 0)
-                enc.setBuffer(p.stageWarped1Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-
-                warp.encode(into: enc, source: p.f0Tex, flow: p.stageFlowTex0, output: p.stageWf0Tex)
-                warp.encode(into: enc, source: p.f1Tex, flow: p.stageFlowTex1, output: p.stageWf1Tex)
-
-                enc.setComputePipelineState(conv.rgbaTexTo4ChBuf)
-                enc.setTexture(p.stageWf0Tex, index: 0)
-                enc.setBuffer(p.stageWf0Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
-                enc.setTexture(p.stageWf1Tex, index: 0)
-                enc.setBuffer(p.stageWf1Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
-
-                enc.endEncoding()
-
-                warped0IntTD = stageWarped0TD
-                warped1IntTD = stageWarped1TD
-            }
-
-            // 5. Final flow/mask + full-res warp + blend + writeout for THIS timestep.
-            guard let _ = accFlowTD,
-                  let _ = accMaskTD,
-                  let finalFlowIntBuf = accFlowBuf else {
-                // No stages ran — fallback. Convert prev img to this output.
-                let output = outputs[outIdx]
-                let outTex = try PixelBufferConvert.makeTexture(from: output, textureCache: textureCache)
-                guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                    throw IFNetError.commandBufferFailed("fallback convert: makeComputeCommandEncoder failed")
-                }
-                enc.setComputePipelineState(conv.rgbToBGRA)
-                enc.setBuffer(prevImgFullBuf, offset: 0, index: 0)
-                enc.setTexture(outTex, index: 0)
-                dispatch2D(enc, conv.rgbToBGRA, gridW: width, gridH: height)
-                enc.endEncoding()
-                mpsCB.commit()
-                mpsCB.waitUntilCompleted()
-                continue
-            }
-
-            guard let resolvedMaskBuf = accMaskBuf else { throw IFNetError.dimensionsMismatch }
-
-            // 6. Full-res warp + blend + BGRA writeout.
-            let output = outputs[outIdx]
-            let outTex = try PixelBufferConvert.makeTexture(from: output, textureCache: textureCache)
-
-            guard let finalEnc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
-                throw IFNetError.commandBufferFailed("final warp encoder failed")
-            }
-            if useInternalScale {
-                finalEnc.setComputePipelineState(conv.flowUpsampleSplit)
+                var size = SIMD2(UInt32(intW), UInt32(intH))
+                var scale = Float(1 / internalScale)
+                finalEnc.setComputePipelineState(conv.warpBlend)
+                finalEnc.setTextures([a.full, b.full, outTex], range: 0..<3)
                 finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-                var intDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-                var valueScale: Float = Float(1.0 / internalScale)
-                finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
-                finalEnc.setBytes(&valueScale, length: MemoryLayout<Float>.size, index: 2)
-                finalEnc.setTexture(p.finalFlowTex0, index: 0)
-                finalEnc.setTexture(p.finalFlowTex1, index: 1)
-                dispatch2D(finalEnc, conv.flowUpsampleSplit, gridW: width, gridH: height)
-            } else {
-                finalEnc.setComputePipelineState(conv.flowSplit)
-                finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-                finalEnc.setTexture(p.finalFlowTex0, index: 0)
-                finalEnc.setTexture(p.finalFlowTex1, index: 1)
-                dispatch2D(finalEnc, conv.flowSplit, gridW: width, gridH: height)
-            }
+                finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 1)
+                finalEnc.setBytes(&size, length: 8, index: 2)
+                finalEnc.setBytes(&scale, length: 4, index: 3)
+                dispatch2D(finalEnc, conv.warpBlend, gridW: outTex.width, gridH: outTex.height)
+                finalEnc.endEncoding()
 
-            warp.encodeToBuffer(into: finalEnc,
-                                 source: p.srcTex0Full,
-                                 flow: p.finalFlowTex0,
-                                 output: p.finalWarped0Buf,
-                                 width: width, height: height)
-            warp.encodeToBuffer(into: finalEnc,
-                                 source: p.srcTex1Full,
-                                 flow: p.finalFlowTex1,
-                                 output: p.finalWarped1Buf,
-                                 width: width, height: height)
-
-            let cropped = outTex.width != width || outTex.height != height
-            let blendMask = cropped ? conv.blendUpsampleMaskAndPackCropped : conv.blendUpsampleMaskAndPack
-            if cropped {
-                var sourceDim = SIMD2<UInt32>(UInt32(width), UInt32(height))
-                finalEnc.setBytes(&sourceDim, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 4)
-            }
-            if useInternalScale {
-                finalEnc.setComputePipelineState(blendMask)
-                finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-                finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-                finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-                var intDimM: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-                finalEnc.setBytes(&intDimM, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
-                finalEnc.setTexture(outTex, index: 0)
-                dispatch2D(finalEnc, blendMask, gridW: outTex.width, gridH: outTex.height)
-            } else {
-                finalEnc.setComputePipelineState(conv.blendAndPack)
-                finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-                finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-                finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-                finalEnc.setTexture(outTex, index: 0)
-                dispatch2D(finalEnc, conv.blendAndPack, gridW: width, gridH: height)
-            }
-            finalEnc.endEncoding()
-
-            if gpuTimingEnabled && outIdx == timesteps.count - 1 {
-                let cbRef = mpsCB.commandBuffer
-                cbRef.addCompletedHandler { cb in
-                    let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000
-                    let kernelMs = (cb.kernelEndTime - cb.kernelStartTime) * 1000
-                    let line = String(format: "[bench] stream gpu=%.2f ms kernel=%.2f ms\n", gpuMs, kernelMs)
-                    FileHandle.standardError.write(Data(line.utf8))
+                let last = mpsCB.commandBuffer
+                try complete(mpsCB)
+                if verbose || profileStages {
+                    // MPSGraph can commit and continue. The last command alone
+                    // accounts for only the final warp on recent macOS versions.
+                    let ms = (last.gpuEndTime - first.gpuStartTime) * 1000
+                    FileHandle.standardError.write(Data(String(format: "[bench] gpu_span=%.3f ms\n", ms).utf8))
                 }
+                try consume(outIdx, output)
             }
-
-            mpsCB.commit()
-            mpsCB.waitUntilCompleted()
         }  // end per-timestep loop
     }
 

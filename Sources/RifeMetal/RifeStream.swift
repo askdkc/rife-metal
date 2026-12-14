@@ -1,6 +1,5 @@
 import Foundation
 import CoreVideo
-import Metal
 import RifeMetalCore
 
 /// A stateful inference session for video streams. Caches the previous
@@ -9,45 +8,27 @@ import RifeMetalCore
 /// Created via `RifeInterpolator.makeStream(width:height:)`. Not
 /// thread-safe — caller must serialize push/reset on a single instance.
 public final class RifeStream: @unchecked Sendable {
-    private var paddedInputBuffer: CVPixelBuffer?
 
     public let width: Int
     public let height: Int
-
-    // Padded internal-resolution dims (computed at init).
-    internal let paddedW: Int
-    internal let paddedH: Int
-    internal let paddedIntW: Int
-    internal let paddedIntH: Int
 
     // Parent's serial queue; all GPU work routes through this.
     internal let queue: DispatchQueue
     internal let graph: IFNetGraph
     internal let interpolator: RifeInterpolator   // strong; outlives stream
 
-    // Cache buffers (ping-pong slots). Allocated lazily on first push to
-    // avoid up-front allocation cost on streams that get created but never used.
-    internal var featBuf:    [MTLBuffer] = []  // size 0 until first push
-    internal var imgIntBuf:  [MTLBuffer] = []
-    internal var imgFullBuf: [MTLBuffer] = []
-
+    private var slots: [FrameSlot] = []
     internal var prevSlot: Int = 0
     internal var hasCachedPrev: Bool = false
 
     internal init(interpolator: RifeInterpolator,
                   graph: IFNetGraph,
                   width: Int, height: Int,
-                  paddedW: Int, paddedH: Int,
-                  paddedIntW: Int, paddedIntH: Int,
                   queue: DispatchQueue) {
         self.interpolator = interpolator
         self.graph = graph
         self.width = width
         self.height = height
-        self.paddedW = paddedW
-        self.paddedH = paddedH
-        self.paddedIntW = paddedIntW
-        self.paddedIntH = paddedIntH
         self.queue = queue
     }
 
@@ -66,76 +47,58 @@ public final class RifeStream: @unchecked Sendable {
     ///   while keeping the cache fresh.
     public func push(_ frame: CVPixelBuffer,
                      timesteps: [Float]) throws -> [CVPixelBuffer] {
-        // Validate input dims and format.
-        let frameW = CVPixelBufferGetWidth(frame)
-        let frameH = CVPixelBufferGetHeight(frame)
-        guard frameW == width, frameH == height else {
+        var results: [CVPixelBuffer] = []
+        try push(frame, timesteps: timesteps) { _, buffer in results.append(buffer) }
+        return results
+    }
+
+    /// Consume on the serial inference queue. Do not call back into the
+    /// interpolator here. Buffers may be retained by a bounded downstream sink.
+    package func push(_ frame: CVPixelBuffer, timesteps: [Float],
+                      consume: (Int, CVPixelBuffer) throws -> Void) throws {
+        try pushFrame(frame, timesteps: timesteps, output: nil, consume: consume)
+    }
+
+    private func validate(_ frame: CVPixelBuffer) throws {
+        guard CVPixelBufferGetWidth(frame) == width, CVPixelBufferGetHeight(frame) == height else {
             throw RifeError.dimensionMismatch
         }
-        let fmt = CVPixelBufferGetPixelFormatType(frame)
-        let allowed: Set<OSType> = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA]
-        guard allowed.contains(fmt) else {
-            throw RifeError.unsupportedPixelFormat(fmt)
+        let format = CVPixelBufferGetPixelFormatType(frame)
+        guard format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_32RGBA else {
+            throw RifeError.unsupportedPixelFormat(format)
         }
+    }
 
-        return try queue.sync { () -> [CVPixelBuffer] in
-            do {
+    private func pushFrame(_ frame: CVPixelBuffer, timesteps: [Float],
+                           output: CVPixelBuffer?,
+                           consume: (Int, CVPixelBuffer) throws -> Void) throws {
+        try validate(frame)
+        if let output { try validate(output) }
+        try queue.sync {
             try ensureCacheAllocated()
-
-            // Pad input if needed.
-            let needsPad = (paddedW != width) || (paddedH != height)
-            let paddedFrame: CVPixelBuffer
-            if needsPad {
-                paddedFrame = try paddedInput(frame)
-            } else {
-                paddedFrame = frame
-            }
-
-            if !hasCachedPrev {
-                // First push: encode and cache; no output produced.
-                try encodeAndRotate(paddedFrame)
+            let frames = interpolator.frames
+            let input = try frames.input(frame)
+            if !hasCachedPrev || timesteps.isEmpty {
+                try encodeAndRotate(input)
                 hasCachedPrev = true
-                return []
+                return
             }
-
-            // Subsequent push with empty timesteps: cache-rebase only, no inference.
-            guard !timesteps.isEmpty else {
-                try encodeAndRotate(paddedFrame)
-                return []
+            for t in timesteps where !(t > 0 && t < 1) {
+                throw RifeError.invalidTimesteps("timestep \(t) is out of (0, 1)")
             }
-            for t in timesteps {
-                guard t > 0 && t < 1 else {
-                    throw RifeError.invalidTimesteps("timestep \(t) is out of (0, 1)")
-                }
+            let writeSlot = 1 - prevSlot
+            func run(_ target: CVPixelBuffer?) throws {
+                try graph.infer(previous: nil, curr: input, a: slots[prevSlot], b: slots[writeSlot],
+                                timesteps: timesteps,
+                                destination: { _ in try target ?? frames.take(width, height) },
+                                consume: consume)
             }
-
-            // Allocate padded output buffers.
-            var outBuffers: [CVPixelBuffer] = []
-            for _ in timesteps {
-                let outBuf = try PixelBufferConvert.makeOutputPixelBuffer(
-                    width: paddedW, height: paddedH)
-                outBuffers.append(outBuf)
+            if let output {
+                try frames.withOutput(output) { try run($0) }
+            } else {
+                try run(nil)
             }
-
-            try runStreamAndRotate(curr: paddedFrame,
-                                   timesteps: timesteps,
-                                   outputs: outBuffers)
-
-            // Crop outputs back to caller-visible dims if we padded.
-            if needsPad {
-                var cropped: [CVPixelBuffer] = []
-                for paddedOut in outBuffers {
-                    cropped.append(try interpolator.cropPixelBufferForStream(
-                        paddedOut, width: width, height: height))
-                }
-                return cropped
-            }
-            return outBuffers
-            } catch {
-                // 失败时不能假定所有已提交的 GPU 工作都已结束。
-                paddedInputBuffer = nil
-                throw error
-            }
+            prevSlot = writeSlot
         }
     }
 
@@ -157,152 +120,23 @@ public final class RifeStream: @unchecked Sendable {
     /// `RifeError.dimensionMismatch` or `RifeError.unsupportedPixelFormat`.
     public func push(_ frame: CVPixelBuffer,
                      into output: CVPixelBuffer) throws -> Bool {
-        // Validate input dims and format.
-        let frameW = CVPixelBufferGetWidth(frame)
-        let frameH = CVPixelBufferGetHeight(frame)
-        let outW   = CVPixelBufferGetWidth(output)
-        let outH   = CVPixelBufferGetHeight(output)
-        guard frameW == width, frameH == height,
-              outW == width, outH == height else {
-            throw RifeError.dimensionMismatch
-        }
-        let allowed: Set<OSType> = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA]
-        let fmt = CVPixelBufferGetPixelFormatType(frame)
-        let outFmt = CVPixelBufferGetPixelFormatType(output)
-        guard allowed.contains(fmt) else {
-            throw RifeError.unsupportedPixelFormat(fmt)
-        }
-        guard allowed.contains(outFmt) else {
-            throw RifeError.unsupportedPixelFormat(outFmt)
-        }
-
-        return try queue.sync { () -> Bool in
-            do {
-            try ensureCacheAllocated()
-
-            let needsPad = (paddedW != width) || (paddedH != height)
-            let paddedFrame: CVPixelBuffer
-            if needsPad {
-                paddedFrame = try paddedInput(frame)
-            } else {
-                paddedFrame = frame
-            }
-
-            if !hasCachedPrev {
-                // First push: encode + cache; output left untouched.
-                try encodeAndRotate(paddedFrame)
-                hasCachedPrev = true
-                return false
-            }
-
-            if needsPad && (!graph.supportsCroppedOutput || outFmt != kCVPixelFormatType_32BGRA || CVPixelBufferGetIOSurface(output) == nil) {
-                // Allocate padded interim output, run inference into it, crop
-                // into caller's output. (Same shape as stateless interpolate's
-                // padded path.)
-                let paddedOut = try PixelBufferConvert.makeOutputPixelBuffer(
-                    width: paddedW, height: paddedH)
-                try runStreamAndRotate(curr: paddedFrame,
-                                       timesteps: [0.5],
-                                       outputs: [paddedOut])
-                try interpolator.cropPixelBufferForStream(paddedOut, into: output)
-            } else {
-                // Fast path: GPU writes directly into caller's output.
-                // Balanced 的可绑定 BGRA 输出直接裁剪写入，其他档位和缓冲保留原路径。
-                try runStreamAndRotate(curr: paddedFrame,
-                                       timesteps: [0.5],
-                                       outputs: [output])
-            }
-            return true
-            } catch {
-                paddedInputBuffer = nil
-                throw error
-            }
-        }
+        var emitted = false
+        try pushFrame(frame, timesteps: [0.5], output: output) { _, _ in emitted = true }
+        return emitted
     }
 
-    /// Drop cached previous-frame state. Next push goes through the
-    /// first-frame path. Cache buffers are retained for reuse.
+    /// Drop the previous frame but retain the ping-pong buffers for reuse.
     public func reset() {
-        hasCachedPrev = false
-        paddedInputBuffer = nil
+        queue.sync { hasCachedPrev = false }
     }
 
-    // push 在串行队列内等待 GPU 完成，下一帧才可以覆盖这份输入。
-    private func paddedInput(_ frame: CVPixelBuffer) throws -> CVPixelBuffer {
-        if paddedInputBuffer == nil {
-            paddedInputBuffer = try PixelBufferConvert.makeOutputPixelBuffer(width: paddedW, height: paddedH)
-        }
-        return try interpolator.padPixelBufferForStream(frame, paddedW: paddedW, paddedH: paddedH,
-                                                        reusing: paddedInputBuffer)
-    }
-
-    /// Encodes `paddedFrame` into the curr slot's buffers and rotates `prevSlot`
-    /// so the next call sees this slot as prev. Used for the first push and for
-    /// empty-timesteps subsequent pushes (cache rebase without inference).
-    private func encodeAndRotate(_ paddedFrame: CVPixelBuffer) throws {
+    private func encodeAndRotate(_ frame: CVPixelBuffer) throws {
         let writeSlot = 1 - prevSlot
-        try graph.encodeFrame(
-            frame: paddedFrame,
-            featBufOut:    featBuf[writeSlot],
-            imgIntBufOut:  imgIntBuf[writeSlot],
-            imgFullBufOut: imgFullBuf[writeSlot])
-        prevSlot = writeSlot
-    }
-
-    /// Runs the streaming inference graph using `prevSlot` for prev bindings and
-    /// `1 - prevSlot` for curr (encoder writes), then rotates `prevSlot` so the
-    /// freshly-encoded slot becomes prev for the next call.
-    private func runStreamAndRotate(curr: CVPixelBuffer,
-                                    timesteps: [Float],
-                                    outputs: [CVPixelBuffer]) throws {
-        let writeSlot = 1 - prevSlot
-        try graph.runStream(
-            curr: curr,
-            prevFeatBuf:    featBuf[prevSlot],    currFeatBuf:    featBuf[writeSlot],
-            prevImgIntBuf:  imgIntBuf[prevSlot],  currImgIntBuf:  imgIntBuf[writeSlot],
-            prevImgFullBuf: imgFullBuf[prevSlot], currImgFullBuf: imgFullBuf[writeSlot],
-            timesteps: timesteps,
-            outputs:   outputs)
+        try graph.encodeFrame(frame, into: slots[writeSlot])
         prevSlot = writeSlot
     }
 
     private func ensureCacheAllocated() throws {
-        if !featBuf.isEmpty { return }
-        let device = graph.context.device
-
-        let intRGBBytes  = paddedIntW * paddedIntH * 3 * 2     // fp16 packed
-        let intFeatBytes = paddedIntW * paddedIntH * 4 * 2
-        let fullRGBBytes = paddedW    * paddedH    * 3 * 2
-
-        var f: [MTLBuffer] = []
-        var i: [MTLBuffer] = []
-        var fl: [MTLBuffer] = []
-        let intScaleIs1 = (paddedW == paddedIntW && paddedH == paddedIntH)
-
-        for _ in 0..<2 {
-            guard let fb = device.makeBuffer(length: intFeatBytes,
-                                             options: .storageModePrivate),
-                  let fl_buf = device.makeBuffer(length: fullRGBBytes,
-                                                  options: .storageModePrivate)
-            else {
-                throw RifeError.inferenceFailed("RifeStream: MTLBuffer alloc failed")
-            }
-            f.append(fb)
-            fl.append(fl_buf)
-            if intScaleIs1 {
-                // imgInt aliases imgFull when internalScale == 1.
-                i.append(fl_buf)
-            } else {
-                guard let ib = device.makeBuffer(length: intRGBBytes,
-                                                 options: .storageModePrivate)
-                else {
-                    throw RifeError.inferenceFailed("RifeStream: imgInt alloc failed")
-                }
-                i.append(ib)
-            }
-        }
-        self.featBuf    = f
-        self.imgIntBuf  = i
-        self.imgFullBuf = fl
+        if slots.isEmpty { slots = try [graph.makeSlot(), graph.makeSlot()] }
     }
 }

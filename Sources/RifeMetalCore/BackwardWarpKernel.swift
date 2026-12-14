@@ -85,6 +85,11 @@ public final class BackwardWarpKernel {
 
 /// Compiles and exposes the BGRA↔RGB conversion kernels and supporting helpers.
 public final class ConversionKernels {
+    let warpStage: MTLComputePipelineState
+    let warpBlend: MTLComputePipelineState
+    let fillTimestep: MTLComputePipelineState
+    let copyRGB: MTLComputePipelineState
+    let paddedRGB: MTLComputePipelineState
     public let accumulateFlowMask: MTLComputePipelineState
     public let bgraToRGB: MTLComputePipelineState
     public let rgbToBGRA: MTLComputePipelineState
@@ -128,9 +133,19 @@ public final class ConversionKernels {
               let f11 = library.makeFunction(name: "rifeRGBATexTo4ChBuf") else {
             throw BackwardWarpError.shaderNotFound
         }
-        guard let accumulate = library.makeFunction(name: "rifeAccumulateFlowMaskRNA") else {
+        guard let stage = library.makeFunction(name: "rifeWarpStage"),
+              let blend = library.makeFunction(name: "rifeWarpBlend"),
+              let fill = library.makeFunction(name: "rifeFillTimestep"),
+              let copy = library.makeFunction(name: "rifeCopyRGB"),
+              let padded = library.makeFunction(name: "rifePaddedRGB"),
+              let accumulate = library.makeFunction(name: "rifeAccumulateFlowMaskRNA") else {
             throw BackwardWarpError.shaderNotFound
         }
+        warpStage = try device.makeComputePipelineState(function: stage)
+        warpBlend = try device.makeComputePipelineState(function: blend)
+        fillTimestep = try device.makeComputePipelineState(function: fill)
+        copyRGB = try device.makeComputePipelineState(function: copy)
+        paddedRGB = try device.makeComputePipelineState(function: padded)
         self.accumulateFlowMask = try device.makeComputePipelineState(function: accumulate)
         self.bgraToRGB = try device.makeComputePipelineState(function: f1)
         self.rgbToBGRA = try device.makeComputePipelineState(function: f2)

@@ -37,27 +37,28 @@ final class IFBlockBuilder {
     /// Builds the IFBlock subgraph at the given scale.
     ///
     /// - Parameters:
-    ///   - input: post-concat tensor at full internal resolution. Shape [1, intH, intW, in_ch].
-    ///     Stage 0: in_ch = 15. Stage i>0: in_ch = 24 (before the IFBlockBuilder concats prev_flow).
+    ///   - input: stage-sized concat, or full internal grid for the reference path.
+    ///     Stage 0 has 15 channels. Refinements have 24 plus four flow channels
+    ///     appended here or already included at scale 1.
     ///   - previousFlow: accumulated flow from prior stage at full internal resolution [1, intH, intW, 4].
-    ///     nil for stage 0.
+    ///     nil for stage 0 or if already appended.
     ///   - scale: stage scale factor; v4.25 scale_list is [16, 8, 4, 2, 1].
     /// - Returns: `(flow, mask, feat)` all at full internal resolution.
     ///   flow: [1, intH, intW, 4] (already multiplied by scale).
     ///   mask: [1, intH, intW, 1].
-    ///   feat: [1, intH, intW, 8].
+    ///   feat: [1, intH, intW, 8], omitted when no later stage consumes it.
     func build(input: MPSGraphTensor,
                previousFlow: MPSGraphTensor?,
-               scale: Int) throws -> (flow: MPSGraphTensor, mask: MPSGraphTensor, feat: MPSGraphTensor) {
+               compact: Bool,
+               writesFeatures: Bool,
+               scale: Int) throws -> (flow: MPSGraphTensor, mask: MPSGraphTensor, feat: MPSGraphTensor?) {
 
         let g = graph
 
-        // 1. Downsample input by 1/scale (skip if scale == 1).
         var x = input
-        if scale != 1 {
-            x = g.rifeBilinearResize(input: x,
-                                      scaleFactor: 1.0 / Double(scale),
-                                      name: "\(prefix)downsample_x")
+        if !compact && scale != 1 {
+            x = g.rifeBilinearResize(input: x, scaleFactor: 1 / Double(scale),
+                                     name: "\(prefix)downsample_x")
         }
 
         // 2. If previousFlow provided, downsample + scale-divide, then concat on the channel axis.
@@ -97,27 +98,36 @@ final class IFBlockBuilder {
         }
 
         // 5. lastconv: ConvTranspose2d(c → 4*13, k=4, s=2, p=1) followed by PixelShuffle(r=2).
-        let dW = try loadConst(name: "lastconv.0.weight")
-        let dB = try loadConst(name: "lastconv.0.bias")
+        var dW = try loadConst(name: "lastconv.0.weight")
+        var dB = try loadConst(name: "lastconv.0.bias")
+        // CRD shuffle keeps the four subpixels of each channel contiguous.
+        // No subsequent stage reads the last eight features. Slice only the
+        // output axis (HWIO axis 2 for transposed convolution), never the sum.
+        if !writesFeatures {
+            dW = g.sliceTensor(dW, dimension: 2, start: 0, length: 5 * 4, name: nil)
+            dB = g.sliceTensor(dB, dimension: 0, start: 0, length: 5 * 4, name: nil)
+        }
         var tmp = g.rifeConvTranspose2D(input: x, weight: dW, bias: dB, stride: 2, padding: 1,
                                           name: "\(prefix)lastconv")
-        // PixelShuffle r=2: 4*13=52 channels → 13 channels at 2× spatial resolution.
+        // PixelShuffle r=2 produces 13 channels, or just five in the last stage.
         tmp = g.rifePixelShuffle(input: tmp, blockSize: 2, name: "\(prefix)pixelshuffle")
 
-        // 6. Upsample back to full internal resolution by scale (mirroring step 1's downsample).
-        if scale != 1 {
-            tmp = g.rifeBilinearResize(input: tmp,
-                                        scaleFactor: Double(scale),
-                                        name: "\(prefix)upsample_to_full")
+        if !compact && scale != 1 {
+            tmp = g.rifeBilinearResize(input: tmp, scaleFactor: Double(scale),
+                                       name: "\(prefix)upsample_to_full")
         }
-
-        // 7. Slice 13 channels into flow [0:4], mask [4:5], feat [5:13].
-        let flowRaw = g.sliceTensor(tmp, dimension: 3, start: 0, length: 4,
-                                     name: "\(prefix)slice_flow")
-        let mask    = g.sliceTensor(tmp, dimension: 3, start: 4, length: 1,
-                                     name: "\(prefix)slice_mask")
-        let feat    = g.sliceTensor(tmp, dimension: 3, start: 5, length: 8,
-                                     name: "\(prefix)slice_feat")
+        // Slice at the native stage size so the graph never materializes
+        // a full-resolution, 13-channel intermediate just to split it.
+        func output(_ start: Int, _ length: Int, _ name: String) -> MPSGraphTensor {
+            let slice = g.sliceTensor(tmp, dimension: 3, start: start, length: length,
+                                      name: "\(prefix)slice_\(name)")
+            guard compact, scale != 1 else { return slice }
+            return g.rifeBilinearResize(input: slice, scaleFactor: Double(scale),
+                                         name: "\(prefix)upsample_\(name)")
+        }
+        let flowRaw = output(0, 4, "flow")
+        let mask = output(4, 1, "mask")
+        let feat = writesFeatures ? output(5, 8, "feat") : nil
 
         // 8. Multiply flow by scale (matches the analogous ncnn / PyTorch convention).
         let flowOut: MPSGraphTensor

@@ -12,18 +12,27 @@ struct RifeMetalCLI: ParsableCommand {
     )
 
     @Option(name: [.customShort("0")], help: "First input image (png/jpeg/heic).")
-    var firstFrame: String
+    var firstFrame: String?
 
     @Option(name: [.customShort("1")], help: "Second input image (png/jpeg/heic).")
-    var secondFrame: String
+    var secondFrame: String?
 
     @Option(name: .shortAndLong, help: "Output image path. With --timesteps producing multiple frames, this becomes a template — see --timesteps help for the naming rule.")
-    var output: String
+    var output: String?
+
+    @Flag(help: "Read tab-separated first, second and output paths from stdin.")
+    var batch = false
+
+    @Flag(help: "Read one image path per line from stdin and write originals and interpolations to a .mov.")
+    var sequence = false
+
+    @Option(help: "Input frames per second for --sequence.")
+    var fps: Double = 24
 
     @Option(name: .shortAndLong, help: "Path to .rmw weight file.")
     var model: String
 
-    @Option(name: .long, help: "Benchmark mode: run inference N times and print mean/min/max ms (per-frame when --timesteps has multiple values).")
+    @Option(name: .long, help: "Benchmark mode: decode once, run pixel buffer inference N times and print mean/min/max ms (per-frame when --timesteps has multiple values).")
     var bench: Int = 0
 
     @Option(name: .long,
@@ -39,12 +48,19 @@ struct RifeMetalCLI: ParsableCommand {
     var timesteps: String = "0.5"
 
     func run() throws {
-        let firstURL = URL(fileURLWithPath: firstFrame)
-        let secondURL = URL(fileURLWithPath: secondFrame)
         let modelURL = URL(fileURLWithPath: model)
-
-        if benchStream > 0 {
-            try runBenchStream(firstURL: firstURL, secondURL: secondURL, modelURL: modelURL)
+        guard !batch || !sequence else { throw ValidationError("Choose --sequence or --batch") }
+        if batch || sequence {
+            guard firstFrame == nil, secondFrame == nil, bench == 0, benchStream == 0,
+                  batch ? output == nil : output != nil else {
+                throw ValidationError("Use --batch alone or --sequence with -o movie.mov")
+            }
+        } else if firstFrame == nil || secondFrame == nil || output == nil {
+            throw ValidationError("Provide -0, -1 and -o for a pair")
+        }
+        if benchStream > 0, let firstFrame, let secondFrame {
+            try runBenchStream(firstURL: URL(fileURLWithPath: firstFrame),
+                               secondURL: URL(fileURLWithPath: secondFrame), modelURL: modelURL)
             return
         }
 
@@ -75,18 +91,32 @@ struct RifeMetalCLI: ParsableCommand {
             throw ExitCode(3)
         }
 
-        let firstImage: CGImage
-        let secondImage: CGImage
+        if bench == 0 {
+            do {
+                try process(interpolator, times: parsedTimesteps)
+            } catch let error as ValidationError {
+                throw error
+            } catch {
+                FileHandle.standardError.write(Data("rife-metal: \(error)\n".utf8))
+                throw ExitCode(error is RifeError ? 4 : 2)
+            }
+            return
+        }
+        guard let firstFrame, let secondFrame, let output else { throw ValidationError("Missing image pair") }
+        let firstURL = URL(fileURLWithPath: firstFrame)
+        let secondURL = URL(fileURLWithPath: secondFrame)
+        let firstImage: CVPixelBuffer
+        let secondImage: CVPixelBuffer
         do {
-            firstImage = try ImageIOAdapter.readImage(at: firstURL)
-            secondImage = try ImageIOAdapter.readImage(at: secondURL)
+            firstImage = try cgImageToPixelBuffer(ImageIOAdapter.readImage(at: firstURL))
+            secondImage = try cgImageToPixelBuffer(ImageIOAdapter.readImage(at: secondURL))
         } catch {
             FileHandle.standardError.write(
                 Data("rife-metal: input read failed: \(error)\n".utf8))
             throw ExitCode(2)
         }
 
-        let results: [CGImage]
+        let results: [CVPixelBuffer]
         do {
             results = try interpolator.interpolate(previous: firstImage,
                                                     current: secondImage,
@@ -103,9 +133,10 @@ struct RifeMetalCLI: ParsableCommand {
             samples.reserveCapacity(bench)
             for _ in 0..<bench {
                 let t0 = DispatchTime.now()
-                _ = try interpolator.interpolate(previous: firstImage,
-                                                  current: secondImage,
-                                                  timesteps: parsedTimesteps)
+                try autoreleasepool {
+                    _ = try interpolator.interpolate(previous: firstImage, current: secondImage,
+                                                     timesteps: parsedTimesteps)
+                }
                 let t1 = DispatchTime.now()
                 let ms = Double(t1.uptimeNanoseconds &- t0.uptimeNanoseconds) / 1_000_000
                 samples.append(ms)
@@ -125,7 +156,7 @@ struct RifeMetalCLI: ParsableCommand {
         let outputPaths = resolveOutputPaths(template: output, timesteps: parsedTimesteps)
         for (img, path) in zip(results, outputPaths) {
             do {
-                try ImageIOAdapter.writeImage(img, to: URL(fileURLWithPath: path))
+                try ImageIOAdapter.writeImage(pixelBufferToCGImage(img), to: URL(fileURLWithPath: path))
             } catch {
                 FileHandle.standardError.write(
                     Data("rife-metal: output write failed for \(path): \(error)\n".utf8))
@@ -165,8 +196,8 @@ struct RifeMetalCLI: ParsableCommand {
             throw ExitCode(2)
         }
 
-        let frameA = try cgImageToBGRAPixelBuffer(firstImage)
-        let frameB = try cgImageToBGRAPixelBuffer(secondImage)
+        let frameA = try cgImageToPixelBuffer(firstImage)
+        let frameB = try cgImageToPixelBuffer(secondImage)
 
         // Stateless baseline: 1 warm-up + iters timed.
         _ = try interpolator.interpolate(previous: frameA, current: frameB)
@@ -212,37 +243,86 @@ struct RifeMetalCLI: ParsableCommand {
         }
     }
 
-    private func cgImageToBGRAPixelBuffer(_ image: CGImage) throws -> CVPixelBuffer {
-        let w = image.width, h = image.height
-        let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: w,
-            kCVPixelBufferHeightKey as String: h,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-        ]
-        var pb: CVPixelBuffer?
-        CVPixelBufferCreate(kCFAllocatorDefault, w, h,
-                            kCVPixelFormatType_32BGRA,
-                            attrs as CFDictionary, &pb)
-        guard let buffer = pb else {
-            throw CLIError.parseError("cgImageToBGRAPixelBuffer: CVPixelBufferCreate failed")
+    private func process(_ engine: RifeInterpolator, times: [Float]) throws {
+        let frames = FramePool()
+        let writer = FrameWriter()
+        var stream: RifeStream?
+        var movie: MovieWriter?
+        var count = 0
+
+        func read(_ path: String) throws -> CVPixelBuffer {
+            let image = try ImageIOAdapter.readImage(at: URL(fileURLWithPath: path))
+            return try cgImageToPixelBuffer(image, pool: frames)
         }
-        CVPixelBufferLockBaseAddress(buffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        let info: UInt32 = CGImageAlphaInfo.premultipliedFirst.rawValue
-                         | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer),
-                                  width: w, height: h,
-                                  bitsPerComponent: 8,
-                                  bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                                  space: cs,
-                                  bitmapInfo: info) else {
-            throw CLIError.parseError("cgImageToBGRAPixelBuffer: CGContext failed")
+        func session(_ frame: CVPixelBuffer) throws -> RifeStream {
+            let w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame)
+            if let stream, stream.width == w && stream.height == h { return stream }
+            if sequence && stream != nil { throw RifeError.dimensionMismatch }
+            stream = nil
+            let next = try engine.makeStream(width: w, height: h)
+            stream = next
+            return next
         }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return buffer
+        func pair(_ first: String, _ second: String, _ template: String) throws {
+            let paths = resolveOutputPaths(template: template, timesteps: times)
+            let a = try read(first), b = try read(second)
+            let run = try session(a)
+            run.reset()
+            _ = try run.push(a, timesteps: [])
+            try run.push(b, timesteps: times) { i, frame in
+                let url = URL(fileURLWithPath: paths[i])
+                try writer.enqueue {
+                    try ImageIOAdapter.writeImage(pixelBufferToCGImage(frame), to: url)
+                }
+            }
+        }
+        do {
+            if sequence, let output {
+                let url = URL(fileURLWithPath: output)
+                guard fps.isFinite, fps > 0, url.pathExtension.lowercased() == "mov",
+                      zip(times, times.dropFirst()).allSatisfy({ $0 < $1 }) else {
+                    throw ValidationError("Video requires .mov, positive fps and ascending, unique timesteps")
+                }
+                while let path = readLine() {
+                    try autoreleasepool {
+                        let image = try read(path)
+                        let run = try session(image)
+                        if movie == nil {
+                            movie = try MovieWriter(url: url, width: run.width, height: run.height, fps: fps)
+                        }
+                        guard let movie else { throw ValidationError("Cannot initialize movie") }
+                        let position = Double(count)
+                        try run.push(image, timesteps: times) { i, frame in
+                            let time = position - 1 + Double(times[i])
+                            try writer.enqueue { try movie.append(frame, position: time) }
+                        }
+                        try writer.enqueue { try movie.append(image, position: position) }
+                        count += 1
+                    }
+                }
+                guard count >= 2 else { throw ValidationError("Provide at least two images") }
+            } else if batch {
+                while let row = readLine() {
+                    try autoreleasepool {
+                        let paths = row.components(separatedBy: "\t")
+                        guard paths.count == 3, !paths.contains("") else {
+                            throw ValidationError("Expected three tab-separated paths on row \(count + 1)")
+                        }
+                        try pair(paths[0], paths[1], paths[2])
+                        count += 1
+                    }
+                }
+                guard count > 0 else { throw ValidationError("Empty batch") }
+            } else if let firstFrame, let secondFrame, let output {
+                try pair(firstFrame, secondFrame, output)
+            }
+            try writer.drain()
+            try movie?.finish()
+        } catch {
+            try? writer.drain()
+            movie?.cancel()
+            throw error
+        }
     }
 
     /// Parses `"0.5"` or `"0.33,0.67"` into `[Float]`. Validates non-empty and `(0, 1)` range.

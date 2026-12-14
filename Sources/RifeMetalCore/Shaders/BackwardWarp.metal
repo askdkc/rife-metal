@@ -422,3 +422,88 @@ kernel void rifeRGBATexToRGBBuf(
     output[outIdx + 1] = c.g;
     output[outIdx + 2] = c.b;
 }
+
+// Edge replication happens on the same read as conversion to packed fp16.
+kernel void rifePaddedRGB(texture2d<half> input [[texture(0)]],
+                          texture2d<half, access::write> warpSource [[texture(1)]],
+                          device packed_half3 *output [[buffer(0)]],
+                          constant float &scale [[buffer(1)]],
+                          constant uint &pack [[buffer(2)]],
+                          uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= warpSource.get_width() || p.y >= warpSource.get_height()) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    uint2 edge = uint2(input.get_width(), input.get_height()) - 1;
+    half3 c = scale == 1.0f ? input.read(min(p, edge)).rgb
+                            : input.sample(s, (float2(p) + 0.5f) * scale).rgb;
+    if (pack) output[p.y * warpSource.get_width() + p.x] = c;
+    warpSource.write(half4(c, 1.0h), p);
+}
+
+kernel void rifeCopyRGB(texture2d<half, access::read> input [[texture(0)]],
+                        texture2d<half, access::write> output [[texture(1)]],
+                        uint2 p [[thread_position_in_grid]]) {
+    if (p.x < output.get_width() && p.y < output.get_height()) output.write(input.read(p), p);
+}
+
+kernel void rifeFillTimestep(device ushort *output [[buffer(0)]],
+                             constant ushort &bits [[buffer(1)]],
+                             uint i [[thread_position_in_grid]]) {
+    output[i] = bits;
+}
+
+// Sample RGB and all four encoder channels at precisely the same coordinates.
+// Packed NHWC outputs are directly consumable by the next graph executable.
+kernel void rifeWarpStage(
+    texture2d<half> rgb0 [[texture(0)]], texture2d<half> rgb1 [[texture(1)]],
+    texture2d<half> feat0 [[texture(2)]], texture2d<half> feat1 [[texture(3)]],
+    device const half4 *flow [[buffer(0)]],
+    device packed_half3 *warped0 [[buffer(1)]], device packed_half3 *warped1 [[buffer(2)]],
+    device half4 *wf0 [[buffer(3)]], device half4 *wf1 [[buffer(4)]],
+    uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= rgb0.get_width() || p.y >= rgb0.get_height()) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    uint i = p.y * rgb0.get_width() + p.x;
+    float4 d = float4(flow[i]);
+    float2 center = float2(p) + 0.5f;
+    warped0[i] = rgb0.sample(s, center + d.xy).rgb;
+    warped1[i] = rgb1.sample(s, center + d.zw).rgb;
+    wf0[i] = feat0.sample(s, center + d.xy);
+    wf1[i] = feat1.sample(s, center + d.zw);
+}
+
+// Keep the padded grid for resampling even when the output surface is cropped.
+// Round flow and mask to half at the same boundaries as the separate kernels.
+kernel void rifeWarpBlend(
+    texture2d<half> rgb0 [[texture(0)]], texture2d<half> rgb1 [[texture(1)]],
+    texture2d<half, access::write> output [[texture(2)]],
+    device const half4 *flow [[buffer(0)]], device const half *mask [[buffer(1)]],
+    constant uint2 &size [[buffer(2)]], constant float &scale [[buffer(3)]],
+    uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    float2 center = float2(p) + 0.5f;
+    half4 d;
+    half m;
+    if (scale == 1.0f) {
+        uint i = p.y * size.x + p.x;
+        d = flow[i];
+        m = mask[i];
+    } else {
+        float2 full = float2(rgb0.get_width(), rgb0.get_height());
+        float2 uv = center * float2(size) / full - 0.5f;
+        int2 lo = int2(floor(uv));
+        float2 f = uv - float2(lo);
+        uint2 b = uint2(min(lo + 1, int2(size) - 1));
+        uint2 a = uint2(max(lo, int2(0)));
+        uint i = a.y * size.x + a.x, j = a.y * size.x + b.x;
+        uint k = b.y * size.x + a.x, l = b.y * size.x + b.x;
+        d = half4(mix(mix(float4(flow[i]), float4(flow[j]), f.x),
+                      mix(float4(flow[k]), float4(flow[l]), f.x), f.y) * scale);
+        m = half(mix(mix(float(mask[i]), float(mask[j]), f.x),
+                     mix(float(mask[k]), float(mask[l]), f.x), f.y));
+    }
+    half3 x = rgb0.sample(s, center + float2(d.xy)).rgb;
+    half3 y = rgb1.sample(s, center + float2(d.zw)).rgb;
+    half weight = 1.0h / (1.0h + exp(-m));
+    output.write(half4(x * weight + y * (1.0h - weight), 1.0h), p);
+}

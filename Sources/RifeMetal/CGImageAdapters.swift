@@ -6,41 +6,26 @@ import ImageIO
 public extension RifeInterpolator {
 
     func interpolate(previous: CGImage, current: CGImage) throws -> CGImage {
-        let prevPB = try cgImageToPixelBuffer(previous)
-        let currPB = try cgImageToPixelBuffer(current)
-        let outPB = try interpolate(previous: prevPB, current: currPB)
-        return try pixelBufferToCGImage(outPB)
+        try interpolate(previous: previous, current: current, timesteps: [0.5])[0]
     }
 
     func interpolate(previous: CGImage, current: CGImage,
                      timesteps: [Float]) throws -> [CGImage] {
-        let prevPB = try cgImageToPixelBuffer(previous)
-        let currPB = try cgImageToPixelBuffer(current)
+        let (prevPB, currPB) = try queue.sync {
+            try (cgImageToPixelBuffer(previous, pool: frames), cgImageToPixelBuffer(current, pool: frames))
+        }
         let outs = try interpolate(previous: prevPB, current: currPB, timesteps: timesteps)
         return try outs.map { try pixelBufferToCGImage($0) }
     }
 }
 
-private func cgImageToPixelBuffer(_ image: CGImage) throws -> CVPixelBuffer {
+package func cgImageToPixelBuffer(_ image: CGImage, pool: FramePool = FramePool()) throws -> CVPixelBuffer {
     let width = image.width
     let height = image.height
-    let attrs: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-        kCVPixelBufferWidthKey as String: width,
-        kCVPixelBufferHeightKey as String: height,
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-    ]
-    var buffer: CVPixelBuffer?
-    let err = CVPixelBufferCreate(kCFAllocatorDefault,
-                                  width, height,
-                                  kCVPixelFormatType_32BGRA,
-                                  attrs as CFDictionary,
-                                  &buffer)
-    guard err == kCVReturnSuccess, let buffer else {
-        throw RifeError.inferenceFailed("CVPixelBufferCreate failed: \(err)")
+    let buffer = try pool.take(width, height)
+    guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+        throw RifeError.inferenceFailed("Cannot lock input image")
     }
-    CVPixelBufferLockBaseAddress(buffer, [])
     defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
     guard let base = CVPixelBufferGetBaseAddress(buffer) else {
         throw RifeError.inferenceFailed("CVPixelBufferGetBaseAddress failed")
@@ -57,33 +42,35 @@ private func cgImageToPixelBuffer(_ image: CGImage) throws -> CVPixelBuffer {
                               bitmapInfo: bitmapInfo) else {
         throw RifeError.inferenceFailed("CGContext init failed")
     }
+    ctx.setBlendMode(.copy)
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     return buffer
 }
 
-private func pixelBufferToCGImage(_ buffer: CVPixelBuffer) throws -> CGImage {
-    CVPixelBufferLockBaseAddress(buffer, .readOnly)
-    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-    let width = CVPixelBufferGetWidth(buffer)
+package func pixelBufferToCGImage(_ buffer: CVPixelBuffer) throws -> CGImage {
+    guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+        throw RifeError.inferenceFailed("Cannot lock image")
+    }
+    let row = CVPixelBufferGetBytesPerRow(buffer)
     let height = CVPixelBufferGetHeight(buffer)
-    let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-    guard let base = CVPixelBufferGetBaseAddress(buffer) else {
-        throw RifeError.inferenceFailed("CVPixelBufferGetBaseAddress failed")
+    let retained = Unmanaged.passRetained(buffer)
+    // The provider owns the read lock. Core Video cannot recycle the surface
+    // until the last consumer releases its CGImage.
+    guard let base = CVPixelBufferGetBaseAddress(buffer),
+          let provider = CGDataProvider(dataInfo: retained.toOpaque(), data: base, size: row * height,
+                                        releaseData: { info, _, _ in
+              let frame = Unmanaged<CVPixelBuffer>.fromOpaque(info!).takeRetainedValue()
+              CVPixelBufferUnlockBaseAddress(frame, .readOnly)
+          }) else {
+        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+        retained.release()
+        throw RifeError.inferenceFailed("Cannot create image provider")
     }
-    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-    let bitmapInfo: UInt32 = CGImageAlphaInfo.premultipliedFirst.rawValue
-                            | CGBitmapInfo.byteOrder32Little.rawValue
-    guard let ctx = CGContext(data: base,
-                              width: width,
-                              height: height,
-                              bitsPerComponent: 8,
-                              bytesPerRow: bytesPerRow,
-                              space: cs,
-                              bitmapInfo: bitmapInfo) else {
-        throw RifeError.inferenceFailed("CGContext init failed")
-    }
-    guard let cg = ctx.makeImage() else {
-        throw RifeError.inferenceFailed("CGContext.makeImage failed")
-    }
-    return cg
+    let flags = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+    guard let image = CGImage(width: CVPixelBufferGetWidth(buffer), height: height,
+                              bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: flags,
+                              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    else { throw RifeError.inferenceFailed("Cannot create output image") }
+    return image
 }
